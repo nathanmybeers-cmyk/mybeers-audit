@@ -675,6 +675,7 @@ const DB = {
   set cfg(v){ localStorage.setItem('rsf_cfg', JSON.stringify(v)) },
   getCache(id,t){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); if(!r) return null; if(Date.now()-r.ts > 7*86400000) return null; return r.d }catch(e){ return null } },
   setCache(id,t,d){ try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e){ if(e.name==='QuotaExceededError'||e.code===22){ Object.keys(localStorage).filter(k=>k.startsWith('rsf_c_')).forEach(k=>localStorage.removeItem(k)); try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e2){ console.warn('Cache trop volumineux, non sauvegardé',e2) } } } },
+  getCacheTs(id,t){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); return r&&r.ts ? r.ts : null }catch(e){ return null } },
   clearCache(id){ Object.keys(localStorage).filter(k=>k.startsWith(`rsf_c_${id}`)).forEach(k=>localStorage.removeItem(k)) }
 }
 
@@ -1384,6 +1385,23 @@ async function renderDash(pdvId, force, period) {
     </div>
     <div id="dash-body"><div style="padding:2rem;text-align:center;color:var(--tx2)"><span class="spin"></span>Chargement...</div></div>`
 
+  // Onglets affichés tout de suite : l'onglet Avis Google n'attend pas les données Meta
+  const seq = ++_dashSeq
+  const dashTab = _dashTab[pdvId] || 'ads'
+  const body = document.getElementById('dash-body')
+  body.innerHTML = `
+    <div class="tabs">
+      <div class="tab tab-fb${dashTab==='ads'?' active':''}" onclick="setDashTab('${pdvId}','ads')">Publicités</div>
+      <div class="tab tab-gmb${dashTab==='gmb'?' active':''}" onclick="setDashTab('${pdvId}','gmb')">Avis Google</div>
+    </div>
+    <div id="dash-tab-body"><div style="padding:2rem;text-align:center;color:var(--tx2)"><span class="spin"></span>Chargement des publicités…</div></div>`
+
+  if(dashTab === 'gmb'){
+    await renderAvisGoogleTab(pdv, force)
+    if(seq === _dashSeq && pdv.gmb_place_id) setCacheTs(DB.getCacheTs('gmb', pdv.gmb_place_id))
+    return
+  }
+
   const isRangePeriod = currentPeriod.startsWith('range:')
   // Charger ads_30d en parallèle si absent du cache — garantit que les mois récents
   // apparaissent dans le sélecteur même si l'utilisateur n'a jamais cliqué "30 derniers jours"
@@ -1391,29 +1409,23 @@ async function renderDash(pdvId, force, period) {
   const ads = await loadAds(pdv, force, currentPeriod)
   if(p30d) await p30d
   const adsAll = isRangePeriod ? ads : (currentPeriod!=='30d' ? await loadAds(pdv,false,'max') : (DB.getCache(pdvId,'ads_max')||ads))
+  // L'utilisateur a pu changer d'onglet ou d'établissement pendant le chargement
+  if(seq !== _dashSeq) return
 
-  const cEl = document.getElementById('cache-ts')
-  if(cEl){ try{ const c=DB.getCache(pdvId,'ads_'+currentPeriod); if(c) cEl.textContent=`Mis à jour le ${new Date(JSON.parse(localStorage.getItem(`rsf_c_${pdvId}_ads_${currentPeriod}`))||'{}').ts||0 > 0 ? new Date(JSON.parse(localStorage.getItem(`rsf_c_${pdvId}_ads_${currentPeriod}`)).ts).toLocaleDateString('fr-FR') : ''}` }catch(e){} }
-
-  const body = document.getElementById('dash-body')
-  if(!body) return
-
-  const dashTab = _dashTab[pdvId] || 'ads'
-  body.innerHTML = `
-    <div class="tabs">
-      <div class="tab tab-fb${dashTab==='ads'?' active':''}" onclick="setDashTab('${pdvId}','ads')">Publicités</div>
-      <div class="tab tab-gmb${dashTab==='gmb'?' active':''}" onclick="setDashTab('${pdvId}','gmb')">Avis Google</div>
-    </div>
-    <div id="dash-tab-body"></div>`
+  setCacheTs(DB.getCacheTs(pdvId, 'ads_'+currentPeriod))
   const tb = document.getElementById('dash-tab-body')
-  if(dashTab === 'gmb'){
-    renderAvisGoogleTab(pdv, force)
-  } else {
-    tb.innerHTML = `<div id="t-ads">${renderAdsTab(ads, pdv, adsAll)}</div>`
-    setTimeout(()=>{ if(adsAll && !adsAll.error && Array.isArray(adsAll)) drawAdsChart(computeTypes(getFiltered(ads, adsAll))) }, 100)
-  }
+  if(!tb) return
+  tb.innerHTML = `<div id="t-ads">${renderAdsTab(ads, pdv, adsAll)}</div>`
+  setTimeout(()=>{ if(adsAll && !adsAll.error && Array.isArray(adsAll)) drawAdsChart(computeTypes(getFiltered(ads, adsAll))) }, 100)
 }
 
+// « Mis à jour le … » dans la barre du haut (vide si aucune date connue)
+function setCacheTs(ts) {
+  const el = document.getElementById('cache-ts')
+  if(el) el.textContent = ts ? 'Mis à jour le ' + new Date(ts).toLocaleDateString('fr-FR') : ''
+}
+
+let _dashSeq = 0
 let _dashTab = {}
 function setDashTab(pdvId, tab) {
   _dashTab[pdvId] = tab
