@@ -344,27 +344,12 @@ async function exportPDF(pdvId) {
   })
 
   // ── SCORES SYNTHÈSE ───────────────────────────────────────────────────────
-  const DUREE_MIN_local = { 'Apéro Concert':5,'Apéro Quiz':4,'Club Mix':5,'Open Mix':5,'Fléchettes':4,'SBK':4,'Crush':4,'Sport':2,'Karaoke':4,'Comedy Club':4,'Divers':2,'Beer Pong':7,'Flash Tattoo':4,'Poker':5 }
-  const BUDGET_CIBLE_local = { 'Apéro Concert':50,'Apéro Quiz':40,'Club Mix':50,'Open Mix':50,'Fléchettes':30,'SBK':30,'Crush':30,'Sport':20,'Karaoke':50,'Comedy Club':30,'Divers':20,'Beer Pong':70,'Flash Tattoo':30,'Poker':30 }
-  const getBT = r => { const d=r.date_start&&r.date_stop?Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000)):null; if(r.lifetime_budget)return r.lifetime_budget; if(r.daily_budget&&d)return r.daily_budget*d; return null }
-
-  // Durée
-  const dRows = rows.filter(r=>r.date_start&&r.date_stop&&(DUREE_MIN_local[r._type]!==undefined||r._type==='Soirée'))
-  const dVert = dRows.filter(r=>{const d=Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000));const ol=objMap[r.objective]||r.objective||'—';let min=DUREE_MIN_local[r._type];if(r._type==='Soirée')min=ol==='Événement'?14:5;return min!==undefined&&d>=min}).length
-  const dRatio = dRows.length > 0 ? dVert/dRows.length : null
-
-  // Budget
-  const bRows = rows.filter(r=>{const bt=getBT(r);if(!bt)return false;const ol=objMap[r.objective]||r.objective||'—';if(r._type==='Soirée')return['Événement','Interaction','Trafic'].includes(ol);return BUDGET_CIBLE_local[r._type]!==undefined})
-  const budgetGroupLocal = {}
-  rows.forEach(r => {
-    if(r._type==='Soirée')return;const cible=BUDGET_CIBLE_local[r._type];if(!cible)return
-    const key=`${r._type}_${r.date_stop}`;if(!budgetGroupLocal[key])budgetGroupLocal[key]={cible,total:0,ids:[]}
-    const bt=getBT(r);if(bt)budgetGroupLocal[key].total+=bt;budgetGroupLocal[key].ids.push(r.campaign_id)
-  })
-  const bBadgeLocal = {}
-  Object.values(budgetGroupLocal).forEach(g=>{const r=g.total/g.cible;const cls=r>=0.9?'ok':r>=0.7?'warn':'bad';g.ids.forEach(id=>{bBadgeLocal[id]={cls,total:g.total}})})
-  const bVert = bRows.filter(r=>{if(r._type==='Soirée'){const bt=getBT(r);const ol=objMap[r.objective]||r.objective||'—';const c=ol==='Événement'?100:50;return bt/c>=0.9}return bBadgeLocal[r.campaign_id]&&bBadgeLocal[r.campaign_id].cls==='ok'}).length
-  const bRatio = bRows.length > 0 ? bVert/bRows.length : null
+  // Durée et budget (règles du rétroplanning, voir RULES)
+  const getBT = ruleBudgetTotal
+  const sc = ruleScores(rows)
+  const dRatio = sc.dRatio, dVert = sc.dVert, dRows = sc.dRows
+  const bRatio = sc.bRatio, bVert = sc.bVert, bRows = sc.bRows
+  const bBadgeLocal = sc.groups
 
   // Objectif
   const oRows = rows.filter(r=>{const ol=objMap[r.objective]||r.objective||'—';return ol!=='—'})
@@ -420,24 +405,13 @@ async function exportPDF(pdvId) {
   // Données tableau
   const rowMeta = rows.map(r => {
     const ol = objMap[r.objective]||r.objective||'—'
-    const duree = r.date_start&&r.date_stop ? Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000)) : null
+    const duree = adDays(r)
     let dureeColor = null
-    if(duree !== null) {
-      let min = DUREE_MIN_local[r._type]
-      if(r._type==='Soirée') min = ol==='Événement' ? 14 : 5
-      if(min !== undefined) dureeColor = duree >= min ? 'green' : 'red'
-    }
-    const bt = getBT(r)
+    const min = ruleMinDays(r)
+    if(duree !== null && min !== undefined) dureeColor = duree >= min ? 'green' : 'red'
     let budgetColor = null
-    if(bt) {
-      if(r._type==='Soirée') {
-        const c = ol==='Événement' ? 100 : 50; const ratio = bt/c
-        budgetColor = ratio>=0.9 ? 'green' : ratio>=0.7 ? 'amber' : 'red'
-      } else {
-        const badge = bBadgeLocal[r.campaign_id]
-        if(badge) budgetColor = badge.cls==='ok' ? 'green' : badge.cls==='warn' ? 'amber' : 'red'
-      }
-    }
+    const badge = bBadgeLocal[r.campaign_id]
+    if(getBT(r) && badge && badge.cls) budgetColor = { bg:'green', ba:'amber', br:'red' }[badge.cls]
     const objColor = ol!=='—' ? (['Interaction','Trafic','Événement'].includes(ol) ? 'green' : 'red') : null
     return { dureeColor, budgetColor, objColor }
   })
@@ -673,7 +647,7 @@ document.getElementById('l-pass').addEventListener('keydown', e=>{ if(e.key==='E
 const DB = {
   get cfg(){ try{ return JSON.parse(localStorage.getItem('rsf_cfg')||'[]') }catch(e){ return [] } },
   set cfg(v){ localStorage.setItem('rsf_cfg', JSON.stringify(v)) },
-  getCache(id,t){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); if(!r) return null; if(Date.now()-r.ts > 7*86400000) return null; return r.d }catch(e){ return null } },
+  getCache(id,t,maxAge=7*86400000){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); if(!r) return null; if(Date.now()-r.ts > maxAge) return null; return r.d }catch(e){ return null } },
   setCache(id,t,d){ try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e){ if(e.name==='QuotaExceededError'||e.code===22){ Object.keys(localStorage).filter(k=>k.startsWith('rsf_c_')).forEach(k=>localStorage.removeItem(k)); try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e2){ console.warn('Cache trop volumineux, non sauvegardé',e2) } } } },
   getCacheTs(id,t){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); return r&&r.ts ? r.ts : null }catch(e){ return null } },
   clearCache(id){ Object.keys(localStorage).filter(k=>k.startsWith(`rsf_c_${id}`)).forEach(k=>localStorage.removeItem(k)) }
@@ -695,26 +669,26 @@ async function fetchMeta(endpoint, token) {
 // ── TYPE DETECTION ─────────────────────────────────────────────────────────
 const TYPE_DEFS = [
   {label:'Comedy Club',   keys:['stand-up','stand up','comedy']},
-  {label:'Open Mix',      keys:['open mix']},
-  {label:'Club Mix',      keys:['club mix','club','mix','🎧']},
+  {label:'DJ SET',        keys:['dj set','open mix','club mix','club','mix','🎧']},
   {label:'Apéro Quiz',    keys:['apéro quiz','apero quiz','quiz']},
   {label:'Apéro Concert', keys:['apéro concert','apero concert','concert','🎸']},
   {label:'Beer Pong',     keys:['beer pong','pong','championnat','🏓']},
   {label:'Fléchettes',    keys:['fléchettes','flechettes','fléchette','flechette','tournoi de fl','🎯']},
   {label:'Karaoke',       keys:['karaoké','karaoke']},
   {label:'SBK',           keys:['sbk','latino','latina']},
-  {label:'Soirée',        keys:['open dj set','dj set','full moon','ground room session','craquage','opening']},
+  {label:'Soirée',        keys:['full moon','ground room session','craquage','opening']},
   {label:'Crush',         keys:['crush','célib','celib','célibataire','celibataire']},
   {label:'Sport',         keys:['vs ','versus','match','foot','rugby','ligue','league','⚽','🏉','🆚']},
   {label:'Flash Tattoo',  keys:['tattoo','tatou','tatouage']},
   {label:'Poker',         keys:['poker']},
+  {label:'Cornhole',      keys:['cornhole','corn hole']},
   {label:'Apéro Huîtres', keys:['huître','huitre']},
 ]
 
 // Couleurs par type (badge class)
 const TYPE_COLORS = {
   'Apéro Quiz':    'ba', 'Apéro Concert': 'ba', 'Beer Pong':   'ba',
-  'Club Mix':      'ba', 'Fléchettes':    'ba', 'Open Mix':    'ba',
+  'DJ SET':        'ba', 'Fléchettes':    'ba', 'Cornhole':    'ba',
   'Karaoke':       'bg', 'Sport':         'bg', 'Crush':       'bg',
   'SBK':           'bg', 'Comedy Club':   'bg', 'Flash Tattoo':'bg', 'Poker': 'bg',
   'Saint-Patrick': 'bg',
@@ -724,11 +698,71 @@ const TYPE_COLORS = {
   'Divers':        'bb',
 }
 
-// Durée minimale en vert par type
-const DUREE_MIN = {
-  'Apéro Concert':5,'Apéro Quiz':4,'Club Mix':5,'Open Mix':5,'Fléchettes':4,'SBK':4,
-  'Crush':4,'Sport':2,'Karaoke':5,'Comedy Club':4,'Divers':2,'Poker':5,
-  'Beer Pong':7,'Flash Tattoo':4,
+// ── RÈGLES DU RÉTROPLANNING (source unique : tableau, PDF, synthèses, comparatif) ──
+// budget = budget total cible de l'animation (somme de toutes ses actions : FB + IG,
+//          évènement + post + reel). Comparé à la somme des pubs du même type qui
+//          finissent le même jour : ≥ 90 % vert, ≥ 70 % orange, sinon rouge.
+// days   = anticipation minimale (jours de diffusion) selon le format de la pub :
+//          event = évènement Facebook ; post / reel = publication (reel = vidéo) ;
+//          other = toute autre publication.
+// Types absents de la table (Saint-Patrick, Blind test, Apéro Huîtres) : pas de contrôle.
+const RULES = {
+  'Apéro Concert': { budget: 63.5, days: { event: 7, other: 3 } },   // évènement FB 7 j + post IG 3 j
+  'Apéro Quiz':    { budget: 48,   days: { other: 3 } },             // FB 27 € + IG 21 €
+  'DJ SET':        { budget: 82.5, days: { other: 5 } },             // FB 50 € + IG 32,50 €
+  'Comedy Club':   { budget: 42,   days: { other: 7 } },
+  'Crush':         { budget: 91,   days: { other: 7 } },             // FB 56 € + IG 35 €
+  'Sport':         { budget: 30,   days: { other: 5 } },
+  'Flash Tattoo':  { budget: 42,   days: { other: 7 } },
+  'Karaoke':       { budget: 45,   days: { other: 5 } },
+  'Poker':         { budget: 25,   days: { other: 5 } },
+  'SBK':           { budget: 45.5, days: { other: 7 } },
+  'Soirée':        { budget: 161,  days: { event: 14, post: 7, reel: 3 } }, // évènement FB 77 € + post IG 63 € + reel IG 21 €
+  'Beer Pong':     { budget: 49,   days: { other: 7 } },
+  'Cornhole':      { budget: 25,   days: { other: 5 } },
+  'Fléchettes':    { budget: 30,   days: { other: 5 } },
+  'Divers':        { budget: 20,   days: { other: 2 } },
+}
+// Durée de diffusion d'une pub, en jours
+const adDays = r => r.date_start && r.date_stop ? Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000) : null
+// Anticipation minimale attendue pour une pub (undefined = pas de contrôle)
+function ruleMinDays(r) {
+  const ru = RULES[r._type]; if(!ru) return undefined
+  const d = ru.days
+  if(r.objective === 'EVENT_RESPONSES' && d.event) return d.event
+  if(d.post !== undefined) return r._video ? d.reel : d.post
+  return d.other
+}
+// Budget total programmé d'une pub (budget à vie, sinon budget quotidien × durée)
+function ruleBudgetTotal(r) {
+  if(r.lifetime_budget) return r.lifetime_budget
+  const d = adDays(r)
+  return r.daily_budget && d ? r.daily_budget * d : null
+}
+const ruleBudgetCls = ratio => ratio >= 0.9 ? 'bg' : ratio >= 0.7 ? 'ba' : 'br'
+// Budget par animation : regroupe type + date de fin → { campaign_id: { cls, total, cible } }
+function ruleBudgetGroups(rows) {
+  const groups = {}
+  rows.forEach(r => {
+    const cible = RULES[r._type]?.budget; if(!cible) return
+    const key = `${r._type}_${r.date_stop}`
+    if(!groups[key]) groups[key] = { cible, total: 0, ids: [] }
+    const bt = ruleBudgetTotal(r); if(bt) groups[key].total += bt
+    groups[key].ids.push(r.campaign_id)
+  })
+  const out = {}
+  Object.values(groups).forEach(g => { const cls = g.total ? ruleBudgetCls(g.total/g.cible) : null; g.ids.forEach(id => { out[id] = { cls, total: g.total, cible: g.cible } }) })
+  return out
+}
+// Scores de synthèse (durée, budget) sur un ensemble de pubs typées
+function ruleScores(rows) {
+  const dRows = rows.filter(r => adDays(r) !== null && ruleMinDays(r) !== undefined)
+  const dVert = dRows.filter(r => adDays(r) >= ruleMinDays(r)).length
+  const groups = ruleBudgetGroups(rows)
+  const bRows = rows.filter(r => ruleBudgetTotal(r) && groups[r.campaign_id])
+  const bVert = bRows.filter(r => groups[r.campaign_id].cls === 'bg').length
+  return { dRows, dVert, dRatio: dRows.length ? dVert/dRows.length : null,
+           bRows, bVert, bRatio: bRows.length ? bVert/bRows.length : null, groups }
 }
 
 function normalizeUnicode(s) {
@@ -753,9 +787,10 @@ const sortTypes = arr => [...arr].sort((a,b)=>(a==='Apéro Huîtres')-(b==='Apé
 
 // Détection du type — ordre de priorité (le 1er qui matche gagne) :
 //  0. « Huître(s) » (avec ou sans accent) → Apéro Huîtres (priorité absolue)
+//  0. « Huître(s) » → Apéro Huîtres ; 0 bis. « Cornhole » (et variantes) → Cornhole
 //  1. Sport (🆚, ⚽…)                        5. « Party » (sauf Karaoke/Crush) → Soirée
 //  2. 17 mars → Saint-Patrick                6. « Blind test » (hors mardi/mercredi)
-//  3. « Quiz » → Apéro Quiz                  7. Mardi non-sport → Apéro Quiz
+//  3. « Quiz » → Apéro Quiz ; 3 bis. « SET » → DJ SET   7. Mardi non-sport → Apéro Quiz
 //  4. Soirées nommées (Génération 2000…)     8. Détection standard (TYPE_DEFS)
 function detectType(name, dateStop) {
   const n  = normalizeUnicode(name||'').toLowerCase()
@@ -767,10 +802,12 @@ function detectType(name, dateStop) {
   const isMar17 = !!d && d.getMonth()===2 && d.getDate()===17
 
   if(has('huitre')) return 'Apéro Huîtres'                             // 0
+  if(/\bcorn[\s'’\-_.]*(hole|hol|home)s?\b/.test(na)) return 'Cornhole' // 0 bis (cornhole, corn hole, corn'hole…)
   const SPORT = (TYPE_DEFS.find(t=>t.label==='Sport')||{}).keys || []
   if(SPORT.some(has)) return 'Sport'                                   // 1
   if(isMar17) return 'Saint-Patrick'                                   // 2
   if(has('quiz')) return 'Apéro Quiz'                                  // 3
+  if(/\bset\b/.test(na)) return 'DJ SET'                              // 3 bis (« DJ SET », « SET »)
   if(has('generation 2000')) return 'Soirée'                          // 4
   if(has('fuego latino')) return 'Soirée'
   if(has('inauguration')) return 'Soirée'
@@ -797,7 +834,7 @@ function computeTypes(rows) {
     }
     // Règles émoji/mot-clé en fallback (Divers ou Soirée par défaut, sauf si objectif Événement)
     if(!found && (type === 'Divers' || type === 'Soirée') && r.objective !== 'EVENT_RESPONSES') {
-      if(n.includes('🎧') || n.includes('dj'))  type = 'Club Mix'
+      if(n.includes('🎧') || n.includes('dj'))  type = 'DJ SET'
       else if(n.includes('🎤'))                  type = 'Karaoke'
       else if(n.includes('🏓'))                  type = 'Beer Pong'
       else if(n.includes('🎸'))                  type = 'Apéro Concert'
@@ -831,8 +868,8 @@ function computeTypes(rows) {
     // Correspondance forte (dates + préfixe 15 car.) → hérite même si type déjà détecté
     if(strongMatch && r._type !== strongMatch) {
       r._type = strongMatch
-    // Correspondance dates seules → hérite uniquement si type par défaut ou Club Mix
-    } else if(!strongMatch && (r._isDefault || r._type==='Club Mix')) {
+    // Correspondance dates seules → hérite uniquement si type par défaut ou DJ SET
+    } else if(!strongMatch && (r._isDefault || r._type==='DJ SET')) {
       const dateMatch = map[k]
       if(dateMatch) r._type = dateMatch
     }
@@ -840,10 +877,9 @@ function computeTypes(rows) {
   return result
 }
 
-function dureeBadge(duree, type, objectif) {
+function dureeBadge(duree, r) {
   if(duree==='—') return '<span style="color:var(--tx3)">—</span>'
-  let min = DUREE_MIN[type]
-  if(type==='Soirée') min = objectif==='Événement' ? 14 : 5
+  const min = ruleMinDays(r)
   if(min === undefined) return `<span class="badge bb">${duree} jours</span>`
   const ok = duree >= min
   return `<span class="badge ${ok?'bg':'br'}">${duree} jours</span>`
@@ -975,7 +1011,7 @@ function renderAccueil() {
           <div style="display:flex;flex-direction:column;gap:6px;font-size:12px">
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--green-bg);border-radius:var(--r)"><span style="color:var(--green-tx)">✓ Durée atteinte ou dépassée</span><span class="badge bg">Vert</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--red-bg);border-radius:var(--r)"><span style="color:var(--red-tx)">✗ Durée insuffisante</span><span class="badge br">Rouge</span></div>
-            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Seuils : Apéro Quiz 4j · Apéro Concert 5j · Club/Open Mix 5j · Fléchettes/SBK/Crush/Karaoke 4j · Sport/Divers 2j · Beer Pong 7j · Soirée Événement 14j · Soirée autre 5j</div>
+            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Seuils (rétroplanning) : Apéro Quiz 3j · Apéro Concert évènement 7j / post 3j · DJ SET, Sport, Karaoke, Poker, Fléchettes, Cornhole 5j · Comedy Club, Crush, Flash Tattoo, SBK, Beer Pong 7j · Divers 2j · Soirée évènement 14j / post 7j / reel 3j</div>
           </div>
         </div>
         <!-- Budget -->
@@ -985,7 +1021,7 @@ function renderAccueil() {
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--green-bg);border-radius:var(--r)"><span style="color:var(--green-tx)">≥ 90% du budget cible</span><span class="badge bg">Vert</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--amber-bg);border-radius:var(--r)"><span style="color:var(--amber-tx)">Entre 70% et 90%</span><span class="badge ba">Orange</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--red-bg);border-radius:var(--r)"><span style="color:var(--red-tx)">< 70% du budget cible</span><span class="badge br">Rouge</span></div>
-            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Cibles : Apéro Quiz 40€ · Apéro/Club/Open Mix/Karaoke 50€ · Fléchettes/SBK/Crush/Comedy/Flash Tattoo 30€ · Sport/Divers 20€ · Beer Pong 70€ · Soirée Événement 100€ · Soirée autre 50€</div>
+            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Cibles par animation (toutes pubs FB + IG cumulées) : Apéro Quiz 48€ · Apéro Concert 63,50€ · DJ SET 82,50€ · Comedy Club 42€ · Crush 91€ · Sport 30€ · Flash Tattoo 42€ · Karaoke 45€ · Poker 25€ · SBK 45,50€ · Soirée 161€ · Beer Pong 49€ · Cornhole 25€ · Fléchettes 30€ · Divers 20€</div>
           </div>
         </div>
         <!-- Objectif -->
@@ -1319,11 +1355,26 @@ async function loadAds(pdv, force, period) {
       }
     }
 
+    // Pubs vidéo (reels) : la Soirée attend 3 j pour un reel, 7 j pour un post
+    const videoIds = new Set()
+    for (const accountId of accountIds) {
+      let vurl = `${accountId}/ads?fields=campaign_id,creative{object_type}&effective_status=${ST_ALL}&limit=500`
+      let guard = 0
+      while(vurl && guard++ < 20) {
+        try {
+          const d = await fetchMeta(vurl, pdv.fb_token)
+          ;(d.data||[]).forEach(ad => { if(ad.creative?.object_type === 'VIDEO') videoIds.add(ad.campaign_id) })
+          vurl = d.paging?.next ? d.paging.next.replace(/https:\/\/graph\.facebook\.com\/v[\d.]+\//,'').replace(/&access_token=[^&]+/,'') : null
+        } catch(e){ console.warn('[reel] ads:', e.message); break }
+      }
+    }
+
     const merged = insights.map(r => {
       const camp = campMap[r.campaign_id] || {}
       return {
         ...r,
         _continuous: continuousIds.has(r.campaign_id),
+        _video: videoIds.has(r.campaign_id),
         _platforms: [...(platMap[r.campaign_id] || [])],
         campaign_name: camp.name || r.campaign_id || '—',
         date_start: camp.start_time ? camp.start_time.split('T')[0] : null,
@@ -1433,8 +1484,10 @@ function setDashTab(pdvId, tab) {
 }
 
 // ── AVIS GOOGLE ──────────────────────────────────────────────────────────────
+// Avis gardés 6 h dans le navigateur (même durée que le cache serveur)
+const AVIS_CACHE_MS = 6 * 3600000
 async function loadAvisGoogle(placeId, force) {
-  const c = force ? null : DB.getCache('gmb', placeId)
+  const c = force ? null : DB.getCache('gmb', placeId, AVIS_CACHE_MS)
   if(c) return c
   const url = `${AVIS_GOOGLE_URL}?place=${encodeURIComponent(placeId)}${force ? '&force=1' : ''}`
   const r = await fetch(url, {
@@ -1827,51 +1880,10 @@ function renderAdsTab(data, pdv, allData) {
     return m[obj]!==undefined ? m[obj] : '—'
   }
 
-  // ── BUDGET CIBLES ──────────────────────────────────────────────────────────
-  const BUDGET_CIBLE = {
-    'Apéro Concert':50,'Apéro Quiz':40,'Club Mix':50,'Open Mix':50,
-    'Fléchettes':30,'SBK':30,'Crush':30,'Sport':20,'Karaoke':50,
-    'Comedy Club':30,'Divers':20,'Beer Pong':70,'Flash Tattoo':30,'Poker':30
-  }
-
-  const getBudgetTotal = r => {
-    const duree = r.date_start&&r.date_stop ? Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000)) : null
-    if(r.lifetime_budget) return r.lifetime_budget
-    if(r.daily_budget && duree) return r.daily_budget * duree
-    return null
-  }
-
-  // Regrouper par type + date_stop (pas date_start — ils peuvent être lancés en décalé)
-  // Soirée : pas de regroupement, calcul individuel
-  const budgetGroupMap = {}
-  rows.forEach(r => {
-    const objLabel = objMap[r.objective]||r.objective||'—'
-    const type = r._type
-    if(type === 'Soirée') return // Soirée traitée individuellement
-    const cible = BUDGET_CIBLE[type]
-    if(!cible) return
-    const key = `${type}_${r.date_stop}`
-    if(!budgetGroupMap[key]) budgetGroupMap[key] = { cible, total: 0, ids: [] }
-    const bt = getBudgetTotal(r)
-    if(bt) budgetGroupMap[key].total += bt
-    budgetGroupMap[key].ids.push(r.campaign_id)
-  })
-
-  // Couleur selon écart avec la cible
-  const getBudgetBadge = (total, cible) => {
-    if(!total || !cible) return null
-    const ratio = total / cible
-    if(ratio >= 0.9) return 'bg'       // vert : ≥ 90% de la cible
-    else if(ratio >= 0.7) return 'ba'  // orange : entre 70% et 90%
-    else return 'br'                   // rouge : < 70%
-  }
-
-  // Map campaign_id → badge class pour types non-Soirée
-  const budgetBadgeMap = {}
-  Object.values(budgetGroupMap).forEach(g => {
-    const cls = getBudgetBadge(g.total, g.cible)
-    g.ids.forEach(id => { budgetBadgeMap[id] = { cls, total: g.total } })
-  })
+  // ── BUDGET CIBLES (règles du rétroplanning, voir RULES) ─────────────────
+  const getBudgetTotal = ruleBudgetTotal
+  // Budget jugé par animation : type + date de fin (FB + IG, évènement + post + reel)
+  const budgetBadgeMap = ruleBudgetGroups(rows)
 
   // Détecter les types+date_stop avec une seule publication (plateforme manquante)
   const platGroupMap = {}
@@ -1920,20 +1932,10 @@ function renderAdsTab(data, pdv, allData) {
     const budgetTotal = getBudgetTotal(r)
     let budgetDisplay = '—'
     if(budgetTotal !== null) {
-      if(type === 'Soirée') {
-        let cibleSoiree = null
-        if(objLabel === 'Événement') cibleSoiree = 100
-        else if(['Interaction','Trafic'].includes(objLabel)) cibleSoiree = 50
-        const cls = cibleSoiree ? getBudgetBadge(budgetTotal, cibleSoiree) : null
-        budgetDisplay = cls
-          ? `<span class="badge ${cls}">${fmtE(budgetTotal)}</span>`
-          : `<span style="font-weight:500">${fmtE(budgetTotal)}</span>`
-      } else {
-        const entry = budgetBadgeMap[r.campaign_id]
-        budgetDisplay = entry
-          ? `<span class="badge ${entry.cls}">${fmtE(budgetTotal)}</span>`
-          : `<span style="font-weight:500">${fmtE(budgetTotal)}</span>`
-      }
+      const entry = budgetBadgeMap[r.campaign_id]
+      budgetDisplay = entry && entry.cls
+        ? `<span class="badge ${entry.cls}" title="Animation : ${fmtE(entry.total)} sur ${fmtE(entry.cible)} prévus">${fmtE(budgetTotal)}</span>`
+        : `<span style="font-weight:500">${fmtE(budgetTotal)}</span>`
     }
     // Badge plateforme
     const platKey = `${type}_${r.date_stop}`
@@ -1988,7 +1990,7 @@ function renderAdsTab(data, pdv, allData) {
       <td><span class="badge ${tc}">${type}</span></td>
       <td>${fmtD(r.date_start)}</td>
       <td>${fmtD(r.date_stop)}</td>
-      <td>${dureeBadge(duree, type, objLabel)}</td>
+      <td>${dureeBadge(duree, r)}</td>
       <td>${fmt(r.reach)}</td>
       <td>${fmt(getAction(r.actions,'post_interaction_net'))}</td>
       <td>${fmtE(r.spend)}</td>
@@ -2017,40 +2019,10 @@ function renderAdsTab(data, pdv, allData) {
     </div>
     ${(()=>{
       // ── SCORES SYNTHÈSE ──────────────────────────────────────────────────
-      // Durée
-      const dureeRows = rows.filter(r => {
-        const d = r.date_start&&r.date_stop ? Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000)) : null
-        const objLabel = objMap[r.objective]||r.objective||'—'
-        return d !== null && DUREE_MIN[r._type] !== undefined || r._type === 'Soirée'
-      })
-      const dureeVert = dureeRows.filter(r => {
-        const d = Math.round((new Date(r.date_stop)-new Date(r.date_start))/(86400000))
-        const objLabel = objMap[r.objective]||r.objective||'—'
-        let min = DUREE_MIN[r._type]
-        if(r._type==='Soirée') min = objLabel==='Événement' ? 14 : 5
-        return min !== undefined && d >= min
-      }).length
-      const dureeRatio = dureeRows.length > 0 ? dureeVert/dureeRows.length : null
-
-      // Budget
-      const budgetRows = rows.filter(r => {
-        const bt = getBudgetTotal(r)
-        if(!bt) return false
-        const objLabel = objMap[r.objective]||r.objective||'—'
-        if(r._type==='Soirée') return ['Événement','Interaction','Trafic'].includes(objLabel)
-        return BUDGET_CIBLE[r._type] !== undefined
-      })
-      const budgetVert = budgetRows.filter(r => {
-        const entry = budgetBadgeMap[r.campaign_id]
-        if(r._type==='Soirée') {
-          const bt = getBudgetTotal(r)
-          const objLabel = objMap[r.objective]||r.objective||'—'
-          const cible = objLabel==='Événement' ? 100 : 50
-          return bt/cible >= 0.9
-        }
-        return entry && entry.cls === 'bg'
-      }).length
-      const budgetRatio = budgetRows.length > 0 ? budgetVert/budgetRows.length : null
+      // Durée et budget (règles du rétroplanning)
+      const sc = ruleScores(rows)
+      const dureeRatio = sc.dRatio
+      const budgetRatio = sc.bRatio
 
       // Objectif
       const objRows = rows.filter(r => {
@@ -2106,7 +2078,7 @@ function drawAdsChart(rows) {
   const values = labels.map(l=>parseFloat(byType[l].spend.toFixed(2)))
   const colorMap = {
     'Apéro Quiz':'#EF9F27','Apéro Concert':'#EF9F27','Beer Pong':'#EF9F27',
-    'Club Mix':'#EF9F27','Fléchettes':'#EF9F27',
+    'DJ SET':'#EF9F27','Fléchettes':'#EF9F27','Cornhole':'#EF9F27',
     'Karaoke':'#2cb5b5','Sport':'#2cb5b5','Crush':'#2cb5b5',
     'SBK':'#2cb5b5','Comedy Club':'#2cb5b5','Flash Tattoo':'#2cb5b5','Poker':'#2cb5b5',
     'Saint-Patrick':'#1a8a4a','Blind test':'#7F77DD','Apéro Huîtres':'#EF9F27',
@@ -2147,25 +2119,14 @@ function computeMonthMetrics(adsMax,mois){
   })
   if(!monthRows.length) return null
   const objMap={'OUTCOME_ENGAGEMENT':'Interaction','OUTCOME_AWARENESS':'Notoriété','LINK_CLICKS':'Trafic','OUTCOME_TRAFFIC':'Trafic','MESSAGES':'Messages','REACH':'Couverture','EVENT_RESPONSES':'Événement'}
-  const DUREE_MIN_C={'Apéro Concert':5,'Apéro Quiz':4,'Club Mix':5,'Open Mix':5,'Fléchettes':4,'SBK':4,'Crush':4,'Sport':2,'Karaoke':4,'Comedy Club':4,'Divers':2,'Beer Pong':7,'Flash Tattoo':4,'Poker':5}
-  const BUDGET_CIBLE_C={'Apéro Concert':50,'Apéro Quiz':40,'Club Mix':50,'Open Mix':50,'Fléchettes':30,'SBK':30,'Crush':30,'Sport':20,'Karaoke':50,'Comedy Club':30,'Divers':20,'Beer Pong':70,'Flash Tattoo':30,'Poker':30}
   const rows=computeTypes(monthRows)
   const nb_pubs=rows.length
   const budget_total=rows.reduce((a,r)=>a+(parseFloat(r.spend)||0),0)
   const reach_total=rows.reduce((a,r)=>a+(parseInt(r.reach)||0),0)
-  // Score durée
-  const dRows=rows.filter(r=>{const d=r.date_start&&r.date_stop?Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000):null;return d!==null&&(DUREE_MIN_C[r._type]!==undefined||r._type==='Soirée')})
-  const dVert=dRows.filter(r=>{const d=Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000);const ol=objMap[r.objective]||r.objective||'—';let min=DUREE_MIN_C[r._type];if(r._type==='Soirée')min=ol==='Événement'?14:5;return min!==undefined&&d>=min}).length
-  const score_duree=dRows.length>0?dVert/dRows.length:null
-  // Score budget
-  const getBT=r=>{const d=r.date_start&&r.date_stop?Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000):null;if(r.lifetime_budget)return r.lifetime_budget;if(r.daily_budget&&d)return r.daily_budget*d;return null}
-  const bgMap={}
-  rows.forEach(r=>{if(r._type==='Soirée')return;const cible=BUDGET_CIBLE_C[r._type];if(!cible)return;const key=`${r._type}_${r.date_stop}`;if(!bgMap[key])bgMap[key]={cible,total:0,ids:[]};const bt=getBT(r);if(bt)bgMap[key].total+=bt;bgMap[key].ids.push(r.campaign_id)})
-  const bBadge={}
-  Object.values(bgMap).forEach(g=>{const cls=g.total/g.cible>=0.9?'ok':g.total/g.cible>=0.7?'warn':'bad';g.ids.forEach(id=>{bBadge[id]=cls})})
-  const bRows=rows.filter(r=>{const bt=getBT(r);if(!bt)return false;const ol=objMap[r.objective]||r.objective||'—';if(r._type==='Soirée')return['Événement','Interaction','Trafic'].includes(ol);return BUDGET_CIBLE_C[r._type]!==undefined})
-  const bVert=bRows.filter(r=>{if(r._type==='Soirée'){const bt=getBT(r);const ol=objMap[r.objective]||r.objective||'—';return bt/(ol==='Événement'?100:50)>=0.9}return bBadge[r.campaign_id]==='ok'}).length
-  const score_budget=bRows.length>0?bVert/bRows.length:null
+  // Durée et budget (règles du rétroplanning, voir RULES)
+  const _sc=ruleScores(rows)
+  const score_duree=_sc.dRatio
+  const score_budget=_sc.bRatio
   // Score objectif
   const oRows=rows.filter(r=>{const ol=objMap[r.objective]||r.objective||'—';return ol!=='—'})
   const oVert=oRows.filter(r=>['Interaction','Trafic','Événement'].includes(objMap[r.objective]||r.objective||'—')).length
@@ -2190,8 +2151,6 @@ async function saveComparatifEntry(etablissement_id,mois,metriques){
 function _metricsFromTypedRows(rows){
   if(!rows.length) return null
   const objMap={'OUTCOME_ENGAGEMENT':'Interaction','OUTCOME_AWARENESS':'Notoriété','LINK_CLICKS':'Trafic','OUTCOME_TRAFFIC':'Trafic','MESSAGES':'Messages','REACH':'Couverture','EVENT_RESPONSES':'Événement'}
-  const DUREE_MIN_C={'Apéro Concert':5,'Apéro Quiz':4,'Club Mix':5,'Open Mix':5,'Fléchettes':4,'SBK':4,'Crush':4,'Sport':2,'Karaoke':4,'Comedy Club':4,'Divers':2,'Beer Pong':7,'Flash Tattoo':4,'Poker':5}
-  const BUDGET_CIBLE_C={'Apéro Concert':50,'Apéro Quiz':40,'Club Mix':50,'Open Mix':50,'Fléchettes':30,'SBK':30,'Crush':30,'Sport':20,'Karaoke':50,'Comedy Club':30,'Divers':20,'Beer Pong':70,'Flash Tattoo':30,'Poker':30}
   const nb_pubs=rows.length
   const budget_total=rows.reduce((a,r)=>a+(parseFloat(r.spend)||0),0)
   const reach_total=rows.reduce((a,r)=>a+(parseInt(r.reach)||0),0)
@@ -2204,17 +2163,10 @@ function _metricsFromTypedRows(rows){
   const nb_instagram=rows.filter(r=>getPlatform(r)==='instagram').length
   const nb_insta_fb=rows.filter(r=>getPlatform(r)==='insta_fb').length
   const nb_event_fb=rows.filter(r=>getPlatform(r)==='event_fb').length
-  const dRows=rows.filter(r=>{const d=r.date_start&&r.date_stop?Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000):null;return d!==null&&(DUREE_MIN_C[r._type]!==undefined||r._type==='Soirée')})
-  const dVert=dRows.filter(r=>{const d=Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000);const ol=objMap[r.objective]||r.objective||'—';let min=DUREE_MIN_C[r._type];if(r._type==='Soirée')min=ol==='Événement'?14:5;return min!==undefined&&d>=min}).length
-  const score_duree=dRows.length>0?dVert/dRows.length:null
-  const getBT=r=>{const d=r.date_start&&r.date_stop?Math.round((new Date(r.date_stop)-new Date(r.date_start))/86400000):null;if(r.lifetime_budget)return r.lifetime_budget;if(r.daily_budget&&d)return r.daily_budget*d;return null}
-  const bgMap={}
-  rows.forEach(r=>{if(r._type==='Soirée')return;const cible=BUDGET_CIBLE_C[r._type];if(!cible)return;const key=`${r._type}_${r.date_stop}`;if(!bgMap[key])bgMap[key]={cible,total:0,ids:[]};const bt=getBT(r);if(bt)bgMap[key].total+=bt;bgMap[key].ids.push(r.campaign_id)})
-  const bBadge={}
-  Object.values(bgMap).forEach(g=>{const cls=g.total/g.cible>=0.9?'ok':g.total/g.cible>=0.7?'warn':'bad';g.ids.forEach(id=>{bBadge[id]=cls})})
-  const bRows=rows.filter(r=>{const bt=getBT(r);if(!bt)return false;const ol=objMap[r.objective]||r.objective||'—';if(r._type==='Soirée')return['Événement','Interaction','Trafic'].includes(ol);return BUDGET_CIBLE_C[r._type]!==undefined})
-  const bVert=bRows.filter(r=>{if(r._type==='Soirée'){const bt=getBT(r);const ol=objMap[r.objective]||r.objective||'—';return bt/(ol==='Événement'?100:50)>=0.9}return bBadge[r.campaign_id]==='ok'}).length
-  const score_budget=bRows.length>0?bVert/bRows.length:null
+  // Durée et budget (règles du rétroplanning, voir RULES)
+  const _sc=ruleScores(rows)
+  const score_duree=_sc.dRatio
+  const score_budget=_sc.bRatio
   const oRows=rows.filter(r=>{const ol=objMap[r.objective]||r.objective||'—';return ol!=='—'})
   const oVert=oRows.filter(r=>['Interaction','Trafic','Événement'].includes(objMap[r.objective]||r.objective||'—')).length
   const score_objectif=oRows.length>0?oVert/oRows.length:null
@@ -2533,7 +2485,7 @@ async function renderComparatifGoogle(force){
     return
   }
   try {
-    let data = force ? null : DB.getCache('gmb', '_comparatif')
+    let data = force ? null : DB.getCache('gmb', '_comparatif', AVIS_CACHE_MS)
     if(!data){ data = await compGoogleLoad(withPlace); DB.setCache('gmb', '_comparatif', data) }
     _compGoogleData = data
     const ts = document.getElementById('comp-g-ts')

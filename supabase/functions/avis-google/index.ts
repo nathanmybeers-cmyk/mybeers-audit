@@ -1,14 +1,14 @@
 // Edge Function « avis-google »
 // Récupère les avis Google Business Profile, UNE FICHE À LA FOIS, en stockant les
-// avis dans Supabase de façon INCRÉMENTALE (seuls les avis plus récents que le
-// dernier connu sont retéléchargés). Recalcule les agrégats que l'API ne fournit
+// avis dans Supabase. À chaque mise à jour, TOUS les avis sont relus pour garder
+// le statut « répondu » exact (une réponse ne change pas la date de l'avis). Recalcule les agrégats que l'API ne fournit
 // pas (répartition par étoiles, taux de réponse) et fait ressortir les points
 // négatifs récurrents par mots-clés. Détient le secret côté serveur.
 //
 // Appels :
 //   GET (sans param)        → annuaire léger des fiches [{placeId, title, address}]
 //   GET ?place=<placeId>    → données complètes d'une fiche (note, avis, agrégats, points négatifs)
-//   &force=1                → ignore le cache résumé (resync incrémentale quand même)
+//   &force=1                → ignore le cache résumé (6 h) et relit les avis chez Google
 //
 // Secrets requis : GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN
 
@@ -21,7 +21,8 @@ const CORS = {
 const STAR: Record<string, number> = { ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 }
 const DIRECTORY_TTL_MS = 24 * 60 * 60 * 1000 // 24 h
 const SUMMARY_TTL_MS = 6 * 60 * 60 * 1000    // 6 h
-const MAX_FETCH = 2000
+const MAX_FETCH = 3000
+const SB_PAGE = 1000   // Supabase renvoie au plus 1000 lignes par requête
 
 // Thèmes des points NÉGATIFS (analysés sur les avis <= 3 ★, accents ignorés)
 const NEG_THEMES: { key: string; kw: string[] }[] = [
@@ -117,9 +118,20 @@ async function reviewsUpsert(rows: any[]): Promise<void> {
     })
   }
 }
+// Lecture paginée : au-delà de 1000 avis, une seule requête serait tronquée
+async function sbAll(query: string): Promise<any[]> {
+  let out: any[] = []
+  for (let off = 0; off < MAX_FETCH; off += SB_PAGE) {
+    const r = await fetch(`${SB_URL}/rest/v1/gmb_reviews?${query}&offset=${off}&limit=${SB_PAGE}`, { headers: sbHeaders })
+    const rows = await r.json()
+    if (!Array.isArray(rows)) break
+    out = out.concat(rows)
+    if (rows.length < SB_PAGE) break
+  }
+  return out
+}
 async function reviewsAll(placeId: string): Promise<any[]> {
-  const r = await fetch(`${SB_URL}/rest/v1/gmb_reviews?place_id=eq.${encodeURIComponent(placeId)}&select=star,comment,author,create_time,update_time,has_reply&order=update_time.desc&limit=${MAX_FETCH}`, { headers: sbHeaders })
-  return await r.json()
+  return sbAll(`place_id=eq.${encodeURIComponent(placeId)}&select=star,comment,author,create_time,update_time,has_reply&order=update_time.desc,review_id`)
 }
 
 async function paginate(baseUrl: string, token: string, field: string, cap = 2000): Promise<any[]> {
@@ -159,10 +171,14 @@ async function getDirectory(token: string, force: boolean): Promise<Record<strin
   return dir
 }
 
-// ── Sync incrémentale : ne télécharge que les avis plus récents que le dernier stocké ──
+// ── Synchro complète : relit TOUS les avis de la fiche à chaque mise à jour ──
+// Une réponse du propriétaire ne modifie pas l'updateTime de l'avis : une synchro
+// limitée aux avis récents laissait donc « sans réponse » des avis répondus après
+// coup. On relit tout (≈ 1 appel Google par tranche de 50 avis) pour garder le
+// statut de réponse exact et retirer les avis supprimés par Google.
 async function syncReviews(token: string, placeId: string, info: any) {
   const storedMax = await reviewsMaxUpdate(placeId)
-  let fresh: any[] = [], averageRating = 0, totalReviewCount = 0, pageToken = "", reached = false
+  let all: any[] = [], averageRating = 0, totalReviewCount = 0, pageToken = ""
   do {
     const url = `https://mybusiness.googleapis.com/v4/${info.resource}/reviews?pageSize=50&orderBy=updateTime desc` +
       (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "")
@@ -171,8 +187,7 @@ async function syncReviews(token: string, placeId: string, info: any) {
     totalReviewCount = d.totalReviewCount ?? totalReviewCount
     for (const rv of (d.reviews ?? [])) {
       const ut = rv.updateTime ? new Date(rv.updateTime).getTime() : 0
-      if (storedMax !== null && ut <= storedMax) { reached = true; break } // déjà connu → stop
-      fresh.push({
+      all.push({
         place_id: placeId,
         review_id: rv.reviewId ?? rv.name ?? `${ut}`,
         star: STAR[rv.starRating] ?? null,
@@ -183,10 +198,25 @@ async function syncReviews(token: string, placeId: string, info: any) {
         has_reply: !!rv.reviewReply?.comment,
       })
     }
-    pageToken = (!reached && d.nextPageToken) ? d.nextPageToken : ""
-  } while (pageToken && fresh.length < MAX_FETCH)
-  await reviewsUpsert(fresh)
-  return { averageRating, totalReviewCount, newCount: fresh.length, firstSync: storedMax === null }
+    pageToken = d.nextPageToken ?? ""
+  } while (pageToken && all.length < MAX_FETCH)
+  const complete = !pageToken   // liste Google lue jusqu'au bout
+  await reviewsUpsert(all)
+  if (complete) await reviewsDeleteMissing(placeId, new Set(all.map((r) => r.review_id)))
+  const newCount = all.filter((r) => storedMax === null || (r.update_time && new Date(r.update_time).getTime() > storedMax)).length
+  return { averageRating, totalReviewCount, newCount, firstSync: storedMax === null }
+}
+
+// Retire de Supabase les avis qui n'existent plus chez Google (supprimés par l'auteur ou par Google)
+async function reviewsDeleteMissing(placeId: string, keep: Set<string>): Promise<void> {
+  try {
+    const stored = await sbAll(`place_id=eq.${encodeURIComponent(placeId)}&select=review_id&order=review_id`)
+    const gone = stored.map((x) => x.review_id).filter((id) => !keep.has(id))
+    for (let i = 0; i < gone.length; i += 50) {
+      const ids = gone.slice(i, i + 50).map((id) => `"${String(id).replace(/"/g, '\\"')}"`).join(",")
+      await fetch(`${SB_URL}/rest/v1/gmb_reviews?place_id=eq.${encodeURIComponent(placeId)}&review_id=in.(${encodeURIComponent(ids)})`, { method: "DELETE", headers: sbHeaders })
+    }
+  } catch { /* non bloquant : les agrégats restent calculés sur l'existant */ }
 }
 
 // ── Points récurrents par mots-clés (négatifs ou positifs) ──────────────────
@@ -270,7 +300,7 @@ Deno.serve(async (req) => {
     const info = dir[place]
     if (!info) return json({ error: "Fiche introuvable dans le compte Google (placeId non géré par ce compte)." }, 404)
 
-    const sync = await syncReviews(token, place, info)   // ne télécharge que les nouveaux avis
+    const sync = await syncReviews(token, place, info)   // relit tous les avis (statut de réponse à jour)
     const stored = await reviewsAll(place)               // ensemble complet conservé dans Supabase
     const summary = summarize(place, info, stored, sync)
     await cachePut(cacheKey, summary)
