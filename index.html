@@ -967,6 +967,29 @@ function getAnimateur(pdv) {
   return 'Non assigné'
 }
 
+// Tableau des règles par animation (page d'accueil) — généré depuis RULES
+function rulesTableHtml() {
+  const eur = n => n.toLocaleString('fr-FR', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 }) + ' €'
+  const daysLabel = d => {
+    const parts = []
+    if(d.event) parts.push(`Évènement FB <strong>${d.event} j</strong>`)
+    if(d.post !== undefined) parts.push(`Post <strong>${d.post} j</strong>`, `Reel <strong>${d.reel} j</strong>`)
+    if(d.other !== undefined) parts.push(d.event ? `Autre pub <strong>${d.other} j</strong>` : `<strong>${d.other} j</strong>`)
+    return parts.join(' · ')
+  }
+  const rows = Object.entries(RULES).map(([type, ru]) => `<tr>
+      <td class="tal"><span class="badge ${TYPE_COLORS[type]||'bb'}">${type}</span></td>
+      <td class="tal">${daysLabel(ru.days)}</td>
+      <td><strong>${eur(ru.budget)}</strong></td>
+    </tr>`).join('')
+  const sansRegle = Object.keys(TYPE_COLORS).filter(t => !RULES[t])
+  return `<div class="tbl-wrap"><table class="t">
+      <thead><tr><th style="text-align:left">Animation</th><th style="text-align:left">Anticipation minimale</th><th>Budget cible</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    <div style="font-size:11px;color:var(--tx3);margin-top:6px">Le budget cible est le total de toutes les pubs de l'animation (Facebook + Instagram, évènement + post + reel). Sans règle d'anticipation ni de budget : ${sansRegle.join(', ')}.</div>`
+}
+
 function renderAccueil() {
   const cfg = sheetConfig || DB.cfg
 
@@ -1011,7 +1034,7 @@ function renderAccueil() {
           <div style="display:flex;flex-direction:column;gap:6px;font-size:12px">
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--green-bg);border-radius:var(--r)"><span style="color:var(--green-tx)">✓ Durée atteinte ou dépassée</span><span class="badge bg">Vert</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--red-bg);border-radius:var(--r)"><span style="color:var(--red-tx)">✗ Durée insuffisante</span><span class="badge br">Rouge</span></div>
-            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Seuils (rétroplanning) : Apéro Quiz 3j · Apéro Concert évènement 7j / post 3j · DJ SET, Sport, Karaoke, Poker, Fléchettes, Cornhole 5j · Comedy Club, Crush, Flash Tattoo, SBK, Beer Pong 7j · Divers 2j · Soirée évènement 14j / post 7j / reel 3j</div>
+            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Seuil propre à chaque animation : voir le tableau ci-dessous</div>
           </div>
         </div>
         <!-- Budget -->
@@ -1021,7 +1044,7 @@ function renderAccueil() {
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--green-bg);border-radius:var(--r)"><span style="color:var(--green-tx)">≥ 90% du budget cible</span><span class="badge bg">Vert</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--amber-bg);border-radius:var(--r)"><span style="color:var(--amber-tx)">Entre 70% et 90%</span><span class="badge ba">Orange</span></div>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--red-bg);border-radius:var(--r)"><span style="color:var(--red-tx)">< 70% du budget cible</span><span class="badge br">Rouge</span></div>
-            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Cibles par animation (toutes pubs FB + IG cumulées) : Apéro Quiz 48€ · Apéro Concert 63,50€ · DJ SET 82,50€ · Comedy Club 42€ · Crush 91€ · Sport 30€ · Flash Tattoo 42€ · Karaoke 45€ · Poker 25€ · SBK 45,50€ · Soirée 161€ · Beer Pong 49€ · Cornhole 25€ · Fléchettes 30€ · Divers 20€</div>
+            <div style="font-size:11px;color:var(--tx3);margin-top:4px">Budget cumulé de toutes les pubs de l'animation (FB + IG) : voir le tableau ci-dessous</div>
           </div>
         </div>
         <!-- Objectif -->
@@ -1032,6 +1055,10 @@ function renderAccueil() {
             <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:var(--red-bg);border-radius:var(--r)"><span style="color:var(--red-tx)">Tout autre objectif</span><span class="badge br">Rouge</span></div>
           </div>
         </div>
+      </div>
+      <div style="margin-top:1rem;padding-top:1rem;border-top:0.5px solid var(--bd)">
+        <div style="font-size:12px;font-weight:700;color:var(--tx);margin-bottom:8px">📅 Règles par animation (rétroplanning)</div>
+        ${rulesTableHtml()}
       </div>
       <div style="margin-top:1rem;padding-top:1rem;border-top:0.5px solid var(--bd)">
         <div style="font-size:11px;font-weight:700;color:var(--tx2);margin-bottom:6px">Scores de synthèse</div>
