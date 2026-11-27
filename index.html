@@ -2871,9 +2871,11 @@ async function officielAdsSplit(since, until) {
 
 // ── Officiel : détail par publicité (espace « Publicités ») ─────────────────
 // Totaux par pub (tous placements confondus) + vignette, permalien et plateforme
+// Libellés d'objectif de campagne (mêmes que l'audit)
+const OBJ_LABELS = {'OUTCOME_ENGAGEMENT':'Interaction','OUTCOME_AWARENESS':'Notoriété','LINK_CLICKS':'Trafic','OUTCOME_TRAFFIC':'Trafic','MESSAGES':'Messages','REACH':'Couverture','EVENT_RESPONSES':'Événement','POST_ENGAGEMENT':'Interaction','PAGE_LIKES':"J'aime la page",'VIDEO_VIEWS':'Vues vidéo','OUTCOME_LEADS':'Prospects','OUTCOME_SALES':'Ventes','CONVERSIONS':'Conversions'}
 async function officielAdsDetail(since, until) {
   const tr = encodeURIComponent(`{"since":"${since}","until":"${until}"}`)
-  let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,spend,reach,impressions,cpm,ctr,actions&level=ad&time_range=${tr}&limit=200`
+  let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,objective,spend,reach,impressions,cpm,ctr,actions&level=ad&time_range=${tr}&limit=200`
   while(url){
     const d = await fetchMeta(url, ORG.token)
     rows = rows.concat(d.data||[])
@@ -2903,7 +2905,7 @@ async function officielAdsDetail(since, until) {
     const spend = parseFloat(r.spend)||0
     const engagement = getAction(r.actions, 'post_engagement')
     return {
-      id: r.ad_id, name: r.ad_name||'', platform: m.platform||'facebook',
+      id: r.ad_id, name: r.ad_name||'', platform: m.platform||'facebook', objective: OBJ_LABELS[r.objective] || r.objective || '—',
       thumb: m.thumb||'', permalink: m.permalink||'',
       spend, reach: parseInt(r.reach)||0, impressions: parseInt(r.impressions)||0,
       cpm: parseFloat(r.cpm)||0, ctr: parseFloat(r.ctr)||0,
@@ -2937,10 +2939,10 @@ async function officielCachePut(key, data) {
 }
 
 async function loadOfficielAdsDetail(force) {
-  const localKey = 'adsd4_' + currentPeriod
+  const localKey = 'adsd5_' + currentPeriod
   if(!force){ const c = DB.getCache(ORG.key, localKey); if(c) return c }
   const complete = officielPeriodComplete(currentPeriod)
-  const sbKey = `${orgSbPrefix()}adsdetail_v1_${currentPeriod}`
+  const sbKey = `${orgSbPrefix()}adsdetail_v2_${currentPeriod}`
   if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache(ORG.key, localKey, sb); return sb } }
   const {since, until} = officielRange()
   const prog = t => { const el = document.getElementById('off-progress'); if(el) el.textContent = t }
@@ -3345,8 +3347,8 @@ function exportOrgPDF() {
   let head, body, title
   if(mode === 'ads'){
     title = 'Détail par publicité'
-    head = [['Publicité','Plateforme','Budget','Couverture','Impressions','Coût/1000 couv.','CTR','Interactions','Coût/inter.']]
-    body = (_orgLast.ads||[]).map(a => [txt(officielAdLabel(a.name)), a.platform==='instagram'?'Instagram':'Facebook', eur(a.spend), v(a.reach), v(a.impressions),
+    head = [['Publicité','Plateforme','Objectif','Budget','Couverture','Impressions','Coût/1000 couv.','CTR','Interactions','Coût/inter.']]
+    body = (_orgLast.ads||[]).map(a => [txt(officielAdLabel(a.name)), a.platform==='instagram'?'Instagram':'Facebook', a.objective||'-', eur(a.spend), v(a.reach), v(a.impressions),
       eur(a.reach>0?a.spend/a.reach*1000:0), a.ctr?a.ctr.toFixed(2).replace('.',',')+' %':'-', v(a.engagement), eur(a.costPerInter)])
   } else {
     const isIG = mode !== 'facebook'
@@ -3426,7 +3428,7 @@ function officielAdsBody(ads) {
     const thumb = a.thumb ? `<img src="${escHtml(a.thumb)}" loading="lazy" style="width:40px;height:40px;object-fit:cover;border-radius:6px;display:block">` : '<div style="width:40px;height:40px;border-radius:6px;background:var(--bg4)"></div>'
     const name = a.permalink ? `<a href="${escHtml(a.permalink)}" target="_blank" style="color:var(--tx);text-decoration:none">${escHtml(officielAdLabel(a.name))}</a>` : escHtml(officielAdLabel(a.name))
     const coutCouv = a.reach>0 ? a.spend/a.reach*1000 : 0
-    return `<tr><td>${thumb}</td><td class="tal" style="max-width:260px;font-size:11px;line-height:1.4">${name}</td><td>${plat(a.platform)}</td><td>${fmtEur(a.spend)}</td><td>${v(a.reach)}</td><td>${v(a.impressions)}</td><td>${fmtEur(coutCouv)}</td><td>${a.ctr?a.ctr.toFixed(2).replace('.',',')+' %':'—'}</td><td><strong>${v(a.engagement)}</strong></td><td>${fmtEur(a.costPerInter)}</td></tr>`
+    return `<tr><td>${thumb}</td><td class="tal" style="max-width:260px;font-size:11px;line-height:1.4">${name}</td><td>${plat(a.platform)}</td><td>${a.objective && a.objective!=='—' ? objBadge(a.objective) : '—'}</td><td>${fmtEur(a.spend)}</td><td>${v(a.reach)}</td><td>${v(a.impressions)}</td><td>${fmtEur(coutCouv)}</td><td>${a.ctr?a.ctr.toFixed(2).replace('.',',')+' %':'—'}</td><td><strong>${v(a.engagement)}</strong></td><td>${fmtEur(a.costPerInter)}</td></tr>`
   }).join('')
   return `
     <div class="card" style="margin-bottom:1.25rem">
@@ -3450,7 +3452,7 @@ function officielAdsBody(ads) {
     <div class="card" style="margin-bottom:1.25rem">
       <div class="ct">Détail par publicité <span style="font-weight:400;font-size:11px;color:var(--tx3)">— triées par budget décroissant</span></div>
       <div class="tbl-wrap"><table class="t">
-        <thead><tr><th></th><th class="tal">Publicité</th><th>Plateforme</th><th>Budget</th><th>Couverture</th><th>Impressions</th><th>Coût/1000 couv</th><th>CTR</th><th>Interactions</th><th>Coût/inter.</th></tr></thead>
+        <thead><tr><th></th><th class="tal">Publicité</th><th>Plateforme</th><th>Objectif</th><th>Budget</th><th>Couverture</th><th>Impressions</th><th>Coût/1000 couv</th><th>CTR</th><th>Interactions</th><th>Coût/inter.</th></tr></thead>
         <tbody>${body}</tbody>
       </table></div>
     </div>`
