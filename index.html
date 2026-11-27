@@ -3060,8 +3060,9 @@ async function officielFbPostInsights(posts, onProgress) {
     const batch = list.slice(i, i+10)
     await Promise.all(batch.map(async p => {
       // « Spectateurs » = personnes uniques ayant vu le contenu (remplace la couverture sur Facebook)
-      const [mv, mc] = await Promise.all([orgMetric(p.id, ORG.page_token, 'post_total_media_view_unique'), orgMetric(p.id, ORG.page_token, 'post_clicks')])
-      const reach = mv?.values?.[0]?.value ?? null, clicks = mc?.values?.[0]?.value ?? null
+      // « Vues » = nombre total d'affichages du contenu (une même personne peut compter plusieurs fois)
+      const [mv, mc, mvw] = await Promise.all([orgMetric(p.id, ORG.page_token, 'post_total_media_view_unique'), orgMetric(p.id, ORG.page_token, 'post_clicks'), orgMetric(p.id, ORG.page_token, 'post_media_view')])
+      const reach = mv?.values?.[0]?.value ?? null, clicks = mc?.values?.[0]?.value ?? null, views = mvw?.values?.[0]?.value ?? null
       const reactions = p.reactions?.summary?.total_count||0
       const comments = p.comments?.summary?.total_count||0
       const shares = p.shares?.count||0
@@ -3069,7 +3070,7 @@ async function officielFbPostInsights(posts, onProgress) {
       rows.push({
         id: p.id, date: p.created_time, type: typeMap[mt]||(mt?mt.charAt(0).toUpperCase()+mt.slice(1):'Post'),
         caption: (p.message||'').slice(0,90), permalink: p.permalink_url||'', thumb: p.full_picture||'',
-        reach, clicks, likes: reactions, comments, shares,
+        reach, views, clicks, likes: reactions, comments, shares,
         interactions: reactions + comments + shares
       })
     }))
@@ -3098,10 +3099,10 @@ async function loadOfficielFacebook(since, until, prog) {
 
 // ── Officiel : chargement + cache ───────────────────────────────────────────
 async function loadOfficielData(force) {
-  const cacheKey = `off5_${officielPlatform}_${currentPeriod}`
+  const cacheKey = `off6_${officielPlatform}_${currentPeriod}`
   if(!force){ const c = DB.getCache(ORG.key, cacheKey); if(c) return c }
   const complete = officielPeriodComplete(currentPeriod)
-  const sbKey = `${orgSbPrefix()}data_v2_${officielPlatform}_${currentPeriod}`
+  const sbKey = `${orgSbPrefix()}data_v3_${officielPlatform}_${currentPeriod}`
   // Période passée complète (immuable) : servie depuis Supabase, aucun appel Meta
   if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache(ORG.key, cacheKey, sb); return sb } }
   const {since, until} = officielRange()
@@ -3301,10 +3302,10 @@ function exportOrgPDF() {
     title = 'Détail par contenu'
     const rows = _orgLast.data.organic?.rows || []
     head = isIG ? [['Date','Type','Contenu','Couverture','Vues',"J'aime",'Comm.','Partages','Enreg.','Interactions','Abonnés']]
-                : [['Date','Type','Contenu','Spectateurs','Clics','Réactions','Comm.','Partages','Interactions']]
+                : [['Date','Type','Contenu','Spectateurs','Vues','Clics','Réactions','Comm.','Partages','Interactions']]
     body = rows.map(r => isIG
       ? [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.views), v(r.likes), v(r.comments), v(r.shares), v(r.saved), v(r.interactions), v(r.follows)]
-      : [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.clicks), v(r.likes), v(r.comments), v(r.shares), v(r.interactions)])
+      : [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.views), v(r.clicks), v(r.likes), v(r.comments), v(r.shares), v(r.interactions)])
   }
   if(body.length){
     if(y > 170){ doc.addPage(); y = 15 }
@@ -3525,13 +3526,13 @@ function officielPostsTable(d) {
   const dt = s => new Date(s).toLocaleDateString('fr-FR', {day:'2-digit', month:'2-digit', year:'2-digit'})
   const head = isIG
     ? '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th>Couverture</th><th>Vues</th><th>J\'aime</th><th>Comm.</th><th>Partages</th><th>Enreg.</th><th>Interactions</th><th>Abonnés</th>'
-    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th title="Personnes uniques ayant vu le contenu (métrique Meta qui remplace la couverture sur Facebook)">Spectateurs</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
+    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th title="Personnes uniques ayant vu le contenu (métrique Meta qui remplace la couverture sur Facebook)">Spectateurs</th><th title="Nombre total d\'affichages du contenu">Vues</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
   const body = rows.map(r => {
     const thumb = r.thumb ? `<img src="${escHtml(r.thumb)}" loading="lazy" style="width:42px;height:42px;object-fit:cover;border-radius:6px;display:block">` : '<div style="width:42px;height:42px;border-radius:6px;background:var(--bg3)"></div>'
     const caption = `<a href="${escHtml(r.permalink)}" target="_blank" style="color:var(--tx);text-decoration:none">${escHtml(r.caption)||'<span style="color:var(--tx3)">(sans texte)</span>'}</a>`
     return isIG
       ? `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}</td><td>${v(r.views)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td>${v(r.saved)}</td><td><strong>${v(r.interactions)}</strong></td><td>${v(r.follows)}</td></tr>`
-      : `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}</td><td>${v(r.clicks)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td><strong>${v(r.interactions)}</strong></td></tr>`
+      : `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}</td><td>${v(r.views)}</td><td>${v(r.clicks)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td><strong>${v(r.interactions)}</strong></td></tr>`
   }).join('')
   return `<div class="card" style="margin-bottom:1.25rem">
     <div class="ct">Détail par contenu <span style="font-weight:400;font-size:11px;color:var(--tx3)">— ${rows.length} contenu${rows.length>1?'s':''}${d.organic.truncated?' (250 premiers analysés)':''} — statistiques organiques cumulées</span></div>
