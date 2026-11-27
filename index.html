@@ -3224,8 +3224,11 @@ async function renderOfficiel(force, period) {
   if(currentPeriod === 'max') currentPeriod = '30d' // ancien bouton retiré
   const isRange = currentPeriod.startsWith('range:')
   const isMonthYear = currentPeriod.startsWith('year-') || /^\d{4}-\d{1,2}$/.test(currentPeriod)
-  const mode = officielPlatform // 'instagram' | 'facebook' | 'ads'
-  const titleSuffix = mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : ORG.igLabel
+  // L'onglet Avis Google n'existe que pour un établissement (Agence de com)
+  if(officielPlatform === 'gmb' && !ORG.pdvId) officielPlatform = 'instagram'
+  const mode = officielPlatform // 'instagram' | 'facebook' | 'ads' | 'gmb'
+  const isGmb = mode === 'gmb'
+  const titleSuffix = isGmb ? 'Avis Google' : mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : ORG.igLabel
   const bodyClass = mode === 'ads' ? 'off-ads' : mode === 'facebook' ? 'off-fb' : 'off-ig'
   document.getElementById('main').innerHTML = `
     <div class="topbar">
@@ -3233,15 +3236,16 @@ async function renderOfficiel(force, period) {
       <div style="display:flex;gap:8px;align-items:center">
         <span id="off-cache-ts" style="font-size:11px;color:var(--tx3)"></span>
         <button class="btn" onclick="renderOfficiel(true)">Actualiser</button>
-        <button class="btn btn-primary" onclick="exportOrgPDF()" style="background:var(--green);color:#fff;border-color:var(--green)">⬇ PDF</button>
+        ${isGmb?'':`<button class="btn btn-primary" onclick="exportOrgPDF()" style="background:var(--green);color:#fff;border-color:var(--green)">⬇ PDF</button>`}
       </div>
     </div>
     <div class="tabs">
       ${ORG.ig_id?`<div class="tab tab-ig${mode==='instagram'?' active':''}" onclick="officielSetPlatform('instagram')">Instagram</div>`:''}
       <div class="tab tab-fb${mode==='facebook'?' active':''}" onclick="officielSetPlatform('facebook')">Facebook</div>
       <div class="tab tab-ads${mode==='ads'?' active':''}" onclick="officielSetPlatform('ads')">Publicités</div>
+      ${ORG.pdvId?`<div class="tab tab-gmb${isGmb?' active':''}" onclick="officielSetPlatform('gmb')">Avis Google</div>`:''}
     </div>
-    <div style="display:flex;gap:6px;margin-bottom:1rem;align-items:center;flex-wrap:wrap">
+    <div style="display:${isGmb?'none':'flex'};gap:6px;margin-bottom:1rem;align-items:center;flex-wrap:wrap">
       <span style="font-size:12px;color:var(--tx2)">Période :</span>
       <button class="btn btn-sm${currentPeriod==='30d'?' btn-primary':''}" onclick="changePeriod('__officiel__','30d')">30 derniers jours</button>
       <button class="btn btn-sm${isMonthYear?' btn-primary':''}" onclick="openOfficielMonthPicker()">${isMonthYear?officielPeriodLabel():'Résultats mensuels'} ▾</button>
@@ -3249,6 +3253,17 @@ async function renderOfficiel(force, period) {
     </div>
     <div id="off-body" class="${bodyClass}"><div style="padding:2rem;text-align:center;color:var(--tx2)"><span class="spin"></span><span id="off-progress">Chargement…</span></div></div>`
   try {
+    if(isGmb){
+      // Même rendu que l'onglet Avis Google de l'audit (bouton « Audit PDF » inclus)
+      const pdv = (sheetConfig || DB.cfg).find(x => x.id === ORG.pdvId)
+      const body = document.getElementById('off-body')
+      if(!pdv || !body) return
+      body.innerHTML = '<div id="dash-tab-body"></div>'
+      await renderAvisGoogleTab(pdv, force)
+      const ts = document.getElementById('off-cache-ts'), t = pdv.gmb_place_id && DB.getCacheTs('gmb', pdv.gmb_place_id)
+      if(ts && t) ts.textContent = 'Mis à jour le ' + new Date(t).toLocaleDateString('fr-FR')
+      return
+    }
     if(mode === 'ads'){
       const data = await loadOfficielAdsDetail(force)
       if(officielPlatform !== 'ads') return
