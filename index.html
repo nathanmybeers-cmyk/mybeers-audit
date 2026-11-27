@@ -198,6 +198,8 @@ table.t tr:hover td{background:var(--bg3)}
     <div class="ni" data-v="comparatif">Comparatif global</div>
     <div class="ni" data-v="officiel" id="nav-officiel">My Beers Officiel</div>
     <div class="ni" data-v="config" id="nav-config">Gérer les établissements</div>
+    <div class="ns" id="ns-agence">Agence de com</div>
+    <div id="agence-list"></div>
     <div class="ns" id="ns-etabs">Établissements</div>
     <div id="pdv-list"></div>
   </div>
@@ -620,6 +622,8 @@ async function showApp() {
   const nsEtabs = document.getElementById('ns-etabs')
   if(nsEtabs) nsEtabs.style.display = isCM ? 'none' : 'block'
   document.getElementById('pdv-list').style.display = isCM ? 'none' : 'block'
+  // Agence de com : réservé à l'admin
+  ;['ns-agence','agence-list'].forEach(id => { const e = document.getElementById(id); if(e) e.style.display = currentRole === 'admin' ? 'block' : 'none' })
   if(isCM){
     document.querySelectorAll('.ni[data-v]').forEach(e=>e.classList.toggle('active', e.dataset.v==='officiel'))
     setMobTitle('My Beers Officiel')
@@ -910,6 +914,33 @@ function buildSidebar(activePdv) {
     if(!pdvs.length) return ''
     return `<div class="ns" style="margin-top:4px;color:var(--tx)">${anim}</div>${pdvs.map(pdvItem).join('')}`
   }).join('')
+  buildAgenceList()
+}
+
+// ── AGENCE DE COM ────────────────────────────────────────────────────────────
+// Établissements suivis par l'agence de com : vue « organique + payant » (comme My Beers Officiel)
+// → ajouter ici le nom exact de l'établissement (tel qu'enregistré dans « Gérer les établissements »)
+const AGENCE_COM = ["My Beers Clermont-l'Hérault"]
+let _agenceActive = null
+function buildAgenceList() {
+  const el = document.getElementById('agence-list')
+  if(!el) return
+  if(currentRole !== 'admin'){ el.innerHTML = ''; return }
+  const cfg = sheetConfig || DB.cfg || []
+  const pdvs = AGENCE_COM.map(n => cfg.find(p => p.nom === n)).filter(Boolean)
+  el.innerHTML = pdvs.length
+    ? pdvs.map(p => `<div class="pdv-item${_agenceActive===p.id?' active':''}" data-agence="${p.id}" onclick="navAgence('${p.id}')"><span class="sdot" style="background:var(--orchid)"></span>${escHtml(p.nom.replace('My Beers ',''))}</div>`).join('')
+    : '<div style="font-size:11px;color:var(--tx3);padding:6px 10px">Aucun établissement</div>'
+}
+function navAgence(id) {
+  if(currentRole !== 'admin') return
+  if(window.innerWidth <= 768) closeSidebar()
+  _agenceActive = id
+  document.querySelectorAll('.ni[data-v]').forEach(e=>e.classList.remove('active'))
+  document.querySelectorAll('.pdv-item').forEach(e=>e.classList.toggle('active', e.dataset.agence===id))
+  const pdv = (sheetConfig||DB.cfg).find(p=>p.id===id)
+  if(pdv) setMobTitle(pdv.nom.replace('My Beers ',''))
+  openOrganique(id)
 }
 
 // ── NAV ────────────────────────────────────────────────────────────────────
@@ -929,6 +960,7 @@ function setMobTitle(title) {
 }
 function nav(v) {
   if(currentRole === 'cm' && v !== 'officiel') return
+  ORG = ORG_OFFICIEL; _agenceActive = null
   if(window.innerWidth <= 768) closeSidebar()
   document.querySelectorAll('.ni[data-v]').forEach(e=>e.classList.toggle('active',e.dataset.v===v))
   document.querySelectorAll('.pdv-item').forEach(e=>e.classList.remove('active'))
@@ -939,6 +971,7 @@ function nav(v) {
 }
 function navPDV(id) {
   if(currentRole === 'cm') return
+  ORG = ORG_OFFICIEL; _agenceActive = null
   if(window.innerWidth <= 768) closeSidebar()
   currentTypeFilter = null
   document.querySelectorAll('.ni[data-v]').forEach(e=>e.classList.remove('active'))
@@ -2677,6 +2710,41 @@ const OFFICIEL = {
 
 let officielPlatform = localStorage.getItem('rsf_off_platform') || 'instagram'
 
+// Contexte de la vue « organique + payant » : My Beers Officiel par défaut, ou un établissement
+// (même tableau de bord, alimenté par la page FB / le compte IG / le compte pub de l'établissement)
+const ORG_OFFICIEL = {...OFFICIEL, key: 'officiel', title: 'My Beers Officiel', igLabel: '@mybeers.officiel', pdvId: null}
+let ORG = ORG_OFFICIEL
+const orgSbPrefix = () => ORG.key === 'officiel' ? '' : ORG.key + '_'
+let _orgLast = null // dernières données affichées (pour l'export PDF)
+
+async function openOrganique(pdvId) {
+  if(currentRole !== 'admin') return
+  const pdv = (sheetConfig || DB.cfg).find(x => x.id === pdvId)
+  if(!pdv) return
+  const main = document.getElementById('main')
+  Object.values(charts).forEach(c=>{ try{c.destroy()}catch(e){} }); charts={}
+  main.innerHTML = `<div class="topbar"><h1>${escHtml(pdv.nom)}</h1></div><div style="padding:2rem;text-align:center;color:var(--tx2)"><span class="spin"></span>Connexion à la page Facebook et au compte Instagram…</div>`
+  try {
+    if(!pdv.fb_token || !pdv.fb_page_id) throw new Error("Page Facebook ou token Meta non configuré pour cet établissement.")
+    // Token de page + compte Instagram professionnel lié, obtenus avec le token de l'établissement (mis en cache 7 j)
+    const ck = 'org_page_' + pdv.fb_page_id
+    let page = DB.getCache(pdvId, ck)
+    if(!page){
+      const d = await fetchMeta(`${pdv.fb_page_id}?fields=name,access_token,instagram_business_account{id,username}`, pdv.fb_token)
+      if(!d.access_token) throw new Error("Le token Meta de l'établissement n'a pas accès à la page Facebook " + pdv.fb_page_id + '.')
+      page = {page_token: d.access_token, ig_id: d.instagram_business_account?.id || null, ig_username: d.instagram_business_account?.username || ''}
+      DB.setCache(pdvId, ck, page)
+    }
+    ORG = {key: 'org_' + pdvId, pdvId, title: pdv.nom, igLabel: page.ig_username ? '@' + page.ig_username : 'Instagram',
+      ig_id: page.ig_id, fb_page_id: pdv.fb_page_id, ad_account_id: pdv.ad_account_id, token: pdv.fb_token, page_token: page.page_token}
+    if(!ORG.ig_id && officielPlatform === 'instagram') officielPlatform = 'facebook'
+    renderOfficiel(false)
+  } catch(e) {
+    main.innerHTML = `<div class="topbar"><h1>${escHtml(pdv.nom)}</h1></div><div class="card"><div class="warn-box"><strong>Erreur API :</strong> ${escHtml(e.message)}</div></div>`
+  }
+}
+
+
 const isoLocal = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 const escHtml = s => String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))
 const officielNext = d => d.paging?.next ? d.paging.next.replace(/https:\/\/graph\.facebook\.com\/v[\d.]+\//,'').replace(/&access_token=[^&]+/,'') : null
@@ -2716,7 +2784,7 @@ async function officielAdsSplit(since, until) {
   const mk = () => ({spend:0, reach:0, engagement:0, sponsoredFollows:0, visits:0, nbAds:0, nbContents:0})
   const out = {instagram: mk(), facebook: mk(), err: null}
   try {
-    const acc = await fetchMeta(`${OFFICIEL.ad_account_id}/insights?fields=spend,reach,actions&breakdowns=publisher_platform&level=account&time_range=${tr}`, OFFICIEL.token)
+    const acc = await fetchMeta(`${ORG.ad_account_id}/insights?fields=spend,reach,actions&breakdowns=publisher_platform&level=account&time_range=${tr}`, ORG.token)
     ;(acc.data||[]).forEach(r => {
       const o = out[platOf(r)]
       o.spend += parseFloat(r.spend)||0
@@ -2726,13 +2794,13 @@ async function officielAdsSplit(since, until) {
     })
     // Visites sponsorisées = clics de lien des campagnes Trafic (elles pointent vers le profil)
     try {
-      const camp = await fetchMeta(`${OFFICIEL.ad_account_id}/insights?fields=campaign_name,objective,actions&breakdowns=publisher_platform&level=campaign&time_range=${tr}&limit=400`, OFFICIEL.token)
+      const camp = await fetchMeta(`${ORG.ad_account_id}/insights?fields=campaign_name,objective,actions&breakdowns=publisher_platform&level=campaign&time_range=${tr}&limit=400`, ORG.token)
       ;(camp.data||[]).forEach(c => { if(['LINK_CLICKS','OUTCOME_TRAFFIC'].includes(c.objective)) out[platOf(c)].visits += getAction(c.actions,'link_click') })
     } catch(e) { console.warn('[officiel] ads campaigns:', e.message) }
     // Comptage des publicités et des contenus (dédoublonnés par nom, suffixe plateforme retiré)
-    let rows = [], url = `${OFFICIEL.ad_account_id}/insights?fields=ad_id,ad_name,spend&breakdowns=publisher_platform&level=ad&time_range=${tr}&limit=300`
+    let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,spend&breakdowns=publisher_platform&level=ad&time_range=${tr}&limit=300`
     while(url){
-      const d = await fetchMeta(url, OFFICIEL.token)
+      const d = await fetchMeta(url, ORG.token)
       rows = rows.concat(d.data||[])
       url = officielNext(d)
       if(rows.length > 4000) break
@@ -2752,7 +2820,7 @@ async function officielAdsSplit(since, until) {
     for(let i=0; i<adIds.length; i+=50){
       const batch = adIds.slice(i, i+50)
       try {
-        const d = await fetchMeta(`?ids=${batch.join(',')}&fields=creative{source_instagram_media_id,effective_object_story_id}`, OFFICIEL.token)
+        const d = await fetchMeta(`?ids=${batch.join(',')}&fields=creative{source_instagram_media_id,effective_object_story_id}`, ORG.token)
         batch.forEach(id => {
           const c = (d[id]||{}).creative || {}
           if(c.source_instagram_media_id) adPlat[id] = 'instagram'
@@ -2778,9 +2846,9 @@ async function officielAdsSplit(since, until) {
 // Totaux par pub (tous placements confondus) + vignette, permalien et plateforme
 async function officielAdsDetail(since, until) {
   const tr = encodeURIComponent(`{"since":"${since}","until":"${until}"}`)
-  let rows = [], url = `${OFFICIEL.ad_account_id}/insights?fields=ad_id,ad_name,spend,reach,impressions,cpm,ctr,actions&level=ad&time_range=${tr}&limit=200`
+  let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,spend,reach,impressions,cpm,ctr,actions&level=ad&time_range=${tr}&limit=200`
   while(url){
-    const d = await fetchMeta(url, OFFICIEL.token)
+    const d = await fetchMeta(url, ORG.token)
     rows = rows.concat(d.data||[])
     url = officielNext(d)
     if(rows.length > 2000) break
@@ -2792,7 +2860,7 @@ async function officielAdsDetail(since, until) {
   for(let i=0; i<ids.length; i+=50){
     const batch = ids.slice(i, i+50)
     try {
-      const d = await fetchMeta(`?ids=${batch.join(',')}&fields=creative{thumbnail_url,instagram_permalink_url,source_instagram_media_id,effective_object_story_id}`, OFFICIEL.token)
+      const d = await fetchMeta(`?ids=${batch.join(',')}&fields=creative{thumbnail_url,instagram_permalink_url,source_instagram_media_id,effective_object_story_id}`, ORG.token)
       batch.forEach(id => {
         const c = (d[id]||{}).creative || {}
         meta[id] = {
@@ -2843,16 +2911,16 @@ async function officielCachePut(key, data) {
 
 async function loadOfficielAdsDetail(force) {
   const localKey = 'adsd4_' + currentPeriod
-  if(!force){ const c = DB.getCache('officiel', localKey); if(c) return c }
+  if(!force){ const c = DB.getCache(ORG.key, localKey); if(c) return c }
   const complete = officielPeriodComplete(currentPeriod)
-  const sbKey = `adsdetail_v1_${currentPeriod}`
-  if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache('officiel', localKey, sb); return sb } }
+  const sbKey = `${orgSbPrefix()}adsdetail_v1_${currentPeriod}`
+  if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache(ORG.key, localKey, sb); return sb } }
   const {since, until} = officielRange()
   const prog = t => { const el = document.getElementById('off-progress'); if(el) el.textContent = t }
   prog('Détail des publicités…')
   const ads = await officielAdsDetail(since, until)
   const data = {ads, ts: Date.now()}
-  DB.setCache('officiel', localKey, data)
+  DB.setCache(ORG.key, localKey, data)
   if(complete) officielCachePut(sbKey, data)
   return data
 }
@@ -2860,7 +2928,7 @@ async function loadOfficielAdsDetail(force) {
 // ── Officiel : organique Instagram ──────────────────────────────────────────
 async function officielIgTotals(since, until) {
   try {
-    const d = await fetchMeta(`${OFFICIEL.ig_id}/insights?metric=reach,total_interactions,profile_views&period=day&metric_type=total_value&since=${since}&until=${until}`, OFFICIEL.token)
+    const d = await fetchMeta(`${ORG.ig_id}/insights?metric=reach,total_interactions,profile_views&period=day&metric_type=total_value&since=${since}&until=${until}`, ORG.token)
     const g = n => { const m=(d.data||[]).find(x=>x.name===n); return m?.total_value?.value||0 }
     return {reach: g('reach'), interactions: g('total_interactions'), profile_views: g('profile_views')}
   } catch(e) { console.warn('[officiel] ig totals', since, e.message); return {reach:0, interactions:0, profile_views:0} }
@@ -2868,7 +2936,7 @@ async function officielIgTotals(since, until) {
 
 async function officielIgFollows(since, until) {
   try {
-    const d = await fetchMeta(`${OFFICIEL.ig_id}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${since}&until=${until}`, OFFICIEL.token)
+    const d = await fetchMeta(`${ORG.ig_id}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${since}&until=${until}`, ORG.token)
     const res = d.data?.[0]?.total_value?.breakdowns?.[0]?.results || []
     const g = k => { const r = res.find(x=>x.dimension_values?.[0]===k); return r ? (parseInt(r.value)||0) : 0 }
     return {follows: g('FOLLOWER'), unfollows: g('NON_FOLLOWER')}
@@ -2878,9 +2946,9 @@ async function officielIgFollows(since, until) {
 async function officielMediaList(since, until) {
   const sinceT = new Date(since+'T00:00:00').getTime()
   const untilT = new Date(until+'T23:59:59').getTime()
-  let media = [], url = `${OFFICIEL.ig_id}/media?fields=id,timestamp,media_type,media_product_type,caption,permalink,thumbnail_url,media_url,like_count,comments_count&limit=50`
+  let media = [], url = `${ORG.ig_id}/media?fields=id,timestamp,media_type,media_product_type,caption,permalink,thumbnail_url,media_url,like_count,comments_count&limit=50`
   while(url){
-    const d = await fetchMeta(url, OFFICIEL.token)
+    const d = await fetchMeta(url, ORG.token)
     const items = d.data||[]
     items.forEach(m => { const t = new Date(m.timestamp).getTime(); if(t>=sinceT && t<=untilT) media.push(m) })
     const oldest = items.length ? new Date(items[items.length-1].timestamp).getTime() : 0
@@ -2908,7 +2976,7 @@ async function officielMediaInsights(media, onProgress) {
       let ins = null
       for(const metrics of tiers){
         try {
-          const d = await fetchMeta(`${m.id}/insights?metric=${metrics}`, OFFICIEL.token)
+          const d = await fetchMeta(`${m.id}/insights?metric=${metrics}`, ORG.token)
           ins = {}
           ;(d.data||[]).forEach(x => { ins[x.name] = x.values?.[0]?.value||0 })
           break
@@ -2944,26 +3012,35 @@ async function loadOfficielInstagram(since, until, prog) {
   prog('Liste des contenus publiés…')
   const media = await officielMediaList(since, until)
   const organic = await officielMediaInsights(media, (done, total) => prog(`Analyse des contenus… (${done}/${total})`))
-  const info = await fetchMeta(`${OFFICIEL.ig_id}?fields=followers_count,username`, OFFICIEL.token)
+  const info = await fetchMeta(`${ORG.ig_id}?fields=followers_count,username`, ORG.token)
   return {account: acc, fol, nbMedia: media.length, organic, followers: info.followers_count, username: info.username}
 }
 
 // ── Officiel : organique Facebook (token de page requis) ───────────────────
+// Meta a retiré page_impressions_unique (couverture) : remplacé par les « spectateurs » (page_total_media_view_unique).
+// Une métrique par appel : certaines combinaisons renvoient une erreur « transient » (code 2) sur certaines pages.
+async function orgMetric(path, token, metric, extra) {
+  for(let attempt = 0; attempt < 2; attempt++){
+    try {
+      const d = await fetchMeta(`${path}/insights?metric=${metric}${extra||''}`, token)
+      return (d.data||[]).find(x => x.name === metric) || null
+    } catch(e) { if(attempt || /permission/i.test(e.message)) { console.warn('[org] métrique', metric, path, e.message); return null } }
+  }
+}
 async function officielFbPageTotals(since, until) {
-  try {
-    const d = await fetchMeta(`${OFFICIEL.fb_page_id}/insights?metric=page_impressions_unique,page_post_engagements,page_views_total,page_daily_follows_unique,page_daily_unfollows_unique&period=day&since=${since}&until=${until}`, OFFICIEL.page_token)
-    const g = n => { const m=(d.data||[]).find(x=>x.name===n); return (m?.values||[]).reduce((a,v)=>a+(typeof v.value==='number'?v.value:0),0) }
-    return {reach: g('page_impressions_unique'), engagements: g('page_post_engagements'), views: g('page_views_total'), follows: g('page_daily_follows_unique'), unfollows: g('page_daily_unfollows_unique')}
-  } catch(e) { console.warn('[officiel] fb page', since, e.message); return {reach:0, engagements:0, views:0, follows:0, unfollows:0} }
+  const names = ['page_total_media_view_unique','page_post_engagements','page_views_total','page_daily_follows_unique','page_daily_unfollows_unique']
+  const res = await Promise.all(names.map(n => orgMetric(ORG.fb_page_id, ORG.page_token, n, `&period=day&since=${since}&until=${until}`)))
+  const g = i => (res[i]?.values||[]).reduce((a,v)=>a+(typeof v.value==='number'?v.value:0),0)
+  return {reach: g(0), engagements: g(1), views: g(2), follows: g(3), unfollows: g(4)}
 }
 
 async function officielFbPosts(since, until) {
   const sinceT = new Date(since+'T00:00:00').getTime()
   const untilT = new Date(until+'T23:59:59').getTime()
   // limit=25 max : au-delà, Meta renvoie « Please reduce the amount of data »
-  let posts = [], url = `${OFFICIEL.fb_page_id}/published_posts?fields=id,created_time,message,permalink_url,full_picture,shares,reactions.summary(true).limit(0),comments.summary(true).limit(0),attachments{media_type}&limit=25`
+  let posts = [], url = `${ORG.fb_page_id}/published_posts?fields=id,created_time,message,permalink_url,full_picture,shares,reactions.summary(true).limit(0),comments.summary(true).limit(0),attachments{media_type}&limit=25`
   while(url){
-    const d = await fetchMeta(url, OFFICIEL.page_token)
+    const d = await fetchMeta(url, ORG.page_token)
     const items = d.data||[]
     items.forEach(p => { const t = new Date(p.created_time).getTime(); if(t>=sinceT && t<=untilT) posts.push(p) })
     const oldest = items.length ? new Date(items[items.length-1].created_time).getTime() : 0
@@ -2982,12 +3059,9 @@ async function officielFbPostInsights(posts, onProgress) {
   for(let i=0; i<list.length; i+=10){
     const batch = list.slice(i, i+10)
     await Promise.all(batch.map(async p => {
-      let reach = 0, clicks = null
-      try {
-        const d = await fetchMeta(`${p.id}/insights?metric=post_impressions_unique,post_clicks`, OFFICIEL.page_token)
-        const g = n => { const x=(d.data||[]).find(y=>y.name===n); return x?.values?.[0]?.value||0 }
-        reach = g('post_impressions_unique'); clicks = g('post_clicks')
-      } catch(e) { console.warn('[officiel] fb post insight', p.id, e.message) }
+      // « Spectateurs » = personnes uniques ayant vu le contenu (remplace la couverture sur Facebook)
+      const [mv, mc] = await Promise.all([orgMetric(p.id, ORG.page_token, 'post_total_media_view_unique'), orgMetric(p.id, ORG.page_token, 'post_clicks')])
+      const reach = mv?.values?.[0]?.value ?? null, clicks = mc?.values?.[0]?.value ?? null
       const reactions = p.reactions?.summary?.total_count||0
       const comments = p.comments?.summary?.total_count||0
       const shares = p.shares?.count||0
@@ -3018,35 +3092,36 @@ async function loadOfficielFacebook(since, until, prog) {
   prog('Liste des publications…')
   const posts = await officielFbPosts(since, until)
   const organic = await officielFbPostInsights(posts, (done, total) => prog(`Analyse des publications… (${done}/${total})`))
-  const info = await fetchMeta(`${OFFICIEL.fb_page_id}?fields=followers_count,name`, OFFICIEL.token)
+  const info = await fetchMeta(`${ORG.fb_page_id}?fields=followers_count,name`, ORG.token)
   return {account: acc, fol, nbMedia: posts.length, organic, followers: info.followers_count, username: info.name}
 }
 
 // ── Officiel : chargement + cache ───────────────────────────────────────────
 async function loadOfficielData(force) {
-  const cacheKey = `off4_${officielPlatform}_${currentPeriod}`
-  if(!force){ const c = DB.getCache('officiel', cacheKey); if(c) return c }
+  const cacheKey = `off5_${officielPlatform}_${currentPeriod}`
+  if(!force){ const c = DB.getCache(ORG.key, cacheKey); if(c) return c }
   const complete = officielPeriodComplete(currentPeriod)
-  const sbKey = `data_v1_${officielPlatform}_${currentPeriod}`
+  const sbKey = `${orgSbPrefix()}data_v2_${officielPlatform}_${currentPeriod}`
   // Période passée complète (immuable) : servie depuis Supabase, aucun appel Meta
-  if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache('officiel', cacheKey, sb); return sb } }
+  if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache(ORG.key, cacheKey, sb); return sb } }
   const {since, until} = officielRange()
   const prog = t => { const el = document.getElementById('off-progress'); if(el) el.textContent = t }
   // Pubs : un seul fetch pour les deux plateformes, cache séparé
   const adsKey = 'ads4_' + currentPeriod
-  let adsSplit = force ? null : DB.getCache('officiel', adsKey)
+  let adsSplit = force ? null : DB.getCache(ORG.key, adsKey)
   if(!adsSplit){
     prog('Données publicitaires…')
     adsSplit = await officielAdsSplit(since, until)
-    if(!adsSplit.err) DB.setCache('officiel', adsKey, adsSplit)
+    if(!adsSplit.err) DB.setCache(ORG.key, adsKey, adsSplit)
   }
+  if(officielPlatform === 'instagram' && !ORG.ig_id) throw new Error("Aucun compte Instagram professionnel n'est lié à cette page Facebook.")
   const plat = officielPlatform === 'facebook'
     ? await loadOfficielFacebook(since, until, prog)
     : await loadOfficielInstagram(since, until, prog)
   const data = {since, until, platform: officielPlatform, ads: adsSplit[officielPlatform], adsErr: adsSplit.err, ...plat, ts: Date.now()}
   // Ne pas mémoriser un état d'erreur (ex : panne Meta) — il serait servi depuis le cache pendant 7 jours
   if(!adsSplit.err){
-    DB.setCache('officiel', cacheKey, data)
+    DB.setCache(ORG.key, cacheKey, data)
     if(complete) officielCachePut(sbKey, data) // sauvegarde permanente des mois/années passés
   }
   return data
@@ -3054,13 +3129,14 @@ async function loadOfficielData(force) {
 
 // Relevé quotidien dans Supabase (historique long terme des followers)
 async function officielSnapshot() {
+  if(ORG.key !== 'officiel') return
   const today = isoLocal(new Date())
   if(localStorage.getItem('rsf_officiel_snap') === today) return
   try {
-    const info = await fetchMeta(`${OFFICIEL.ig_id}?fields=followers_count`, OFFICIEL.token)
-    const fbInfo = await fetchMeta(`${OFFICIEL.fb_page_id}?fields=followers_count`, OFFICIEL.token)
+    const info = await fetchMeta(`${ORG.ig_id}?fields=followers_count`, ORG.token)
+    const fbInfo = await fetchMeta(`${ORG.fb_page_id}?fields=followers_count`, ORG.token)
     const s = new Date(); s.setDate(s.getDate()-28)
-    const d = await fetchMeta(`${OFFICIEL.ig_id}/insights?metric=reach,follower_count&period=day&since=${isoLocal(s)}&until=${today}`, OFFICIEL.token)
+    const d = await fetchMeta(`${ORG.ig_id}/insights?metric=reach,follower_count&period=day&since=${isoLocal(s)}&until=${today}`, ORG.token)
     const byDay = {}
     ;(d.data||[]).forEach(m => (m.values||[]).forEach(v => {
       const day = v.end_time.slice(0,10)
@@ -3117,24 +3193,26 @@ function applyOfficielMonth() {
 }
 
 async function renderOfficiel(force, period) {
-  if(currentRole !== 'admin' && currentRole !== 'cm') return
+  if(ORG.key === 'officiel' ? (currentRole !== 'admin' && currentRole !== 'cm') : currentRole !== 'admin') return
   if(period) currentPeriod = period
+  _orgLast = null
   if(currentPeriod === 'max') currentPeriod = '30d' // ancien bouton retiré
   const isRange = currentPeriod.startsWith('range:')
   const isMonthYear = currentPeriod.startsWith('year-') || /^\d{4}-\d{1,2}$/.test(currentPeriod)
   const mode = officielPlatform // 'instagram' | 'facebook' | 'ads'
-  const titleSuffix = mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : '@mybeers.officiel'
+  const titleSuffix = mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : ORG.igLabel
   const bodyClass = mode === 'ads' ? 'off-ads' : mode === 'facebook' ? 'off-fb' : 'off-ig'
   document.getElementById('main').innerHTML = `
     <div class="topbar">
-      <h1>My Beers Officiel <span style="font-size:14px;font-weight:400;color:var(--tx2)">— ${titleSuffix}</span></h1>
+      <h1>${escHtml(ORG.title)} <span style="font-size:14px;font-weight:400;color:var(--tx2)">— ${escHtml(titleSuffix)}</span></h1>
       <div style="display:flex;gap:8px;align-items:center">
         <span id="off-cache-ts" style="font-size:11px;color:var(--tx3)"></span>
         <button class="btn" onclick="renderOfficiel(true)">Actualiser</button>
+        <button class="btn btn-primary" onclick="exportOrgPDF()" style="background:var(--green);color:#fff;border-color:var(--green)">⬇ PDF</button>
       </div>
     </div>
     <div class="tabs">
-      <div class="tab tab-ig${mode==='instagram'?' active':''}" onclick="officielSetPlatform('instagram')">Instagram</div>
+      ${ORG.ig_id?`<div class="tab tab-ig${mode==='instagram'?' active':''}" onclick="officielSetPlatform('instagram')">Instagram</div>`:''}
       <div class="tab tab-fb${mode==='facebook'?' active':''}" onclick="officielSetPlatform('facebook')">Facebook</div>
       <div class="tab tab-ads${mode==='ads'?' active':''}" onclick="officielSetPlatform('ads')">Publicités</div>
     </div>
@@ -3150,6 +3228,7 @@ async function renderOfficiel(force, period) {
       const data = await loadOfficielAdsDetail(force)
       if(officielPlatform !== 'ads') return
       _officielAds = data.ads || []
+      _orgLast = {mode: 'ads', ads: _officielAds}
       const body = document.getElementById('off-body')
       if(body) body.innerHTML = officielAdsBody(_officielAds)
       drawOfficielAdsChart()
@@ -3159,6 +3238,7 @@ async function renderOfficiel(force, period) {
     }
     const data = await loadOfficielData(force)
     if(data.platform !== officielPlatform) return // l'utilisateur a changé d'onglet pendant le chargement
+    _orgLast = {mode: data.platform, data}
     const body = document.getElementById('off-body')
     if(body) body.innerHTML = officielBody(data)
     const ts = document.getElementById('off-cache-ts')
@@ -3168,6 +3248,78 @@ async function renderOfficiel(force, period) {
     const body = document.getElementById('off-body')
     if(body) body.innerHTML = `<div class="card"><div class="warn-box"><strong>Erreur API :</strong> ${escHtml(e.message)}</div></div>`
   }
+}
+
+// ── Export PDF de la vue organique + payant (Officiel ou établissement) ─────
+// Les indicateurs sont relus depuis les cartes affichées (mêmes chiffres qu'à l'écran),
+// le détail par contenu / par publicité depuis les données chargées.
+function exportOrgPDF() {
+  if(!_orgLast){ alert('Les données sont encore en cours de chargement.'); return }
+  const { jsPDF } = window.jspdf
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
+  const W = 297, TEAL = [44,181,181], DARK = [26,26,26], GREY = [102,102,102], LGREY = [240,238,234]
+  const clean = t => String(t==null?'':t).replace(/[  ]/g,' ').replace(/[−]/g,'-').replace(/\s+/g,' ').trim()
+  // Légendes : lettres « stylisées » (𝗣𝗢𝗞𝗘𝗥) ramenées au texte normal, emojis retirés (police PDF limitée au latin)
+  const txt = t => clean(String(t||'').normalize('NFKC').replace(/[^\x20-\x7E\u00A0-\u00FF€’‘“”–—…œŒ]/g,' '))
+  const v = n => (n===null||n===undefined) ? '-' : clean(fmt(n))
+  const eur = n => clean(fmtEur(n))
+  const dt = x => new Date(x).toLocaleDateString('fr-FR',{day:'2-digit',month:'2-digit',year:'2-digit'})
+  const mode = _orgLast.mode
+  const modeLabel = mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : 'Instagram ' + ORG.igLabel
+  // Bandeau
+  doc.setFillColor(...TEAL); doc.rect(0, 0, W, 22, 'F')
+  doc.setTextColor(255,255,255); doc.setFont('helvetica','bold'); doc.setFontSize(16)
+  doc.text(clean(ORG.title) + ' — Organique & payant', 12, 10)
+  doc.setFont('helvetica','normal'); doc.setFontSize(10)
+  doc.text(clean(modeLabel + ' · ' + officielPeriodLabel()), 12, 17)
+  doc.text('Exporté le ' + new Date().toLocaleDateString('fr-FR'), W-12, 17, {align:'right'})
+  let y = 30
+  // Indicateurs (cartes affichées)
+  const kpis = []
+  document.querySelectorAll('#off-body .card').forEach(card => {
+    const ct = card.querySelector('.ct'); const items = card.querySelectorAll('.kc')
+    if(!ct || !items.length) return
+    const section = clean(ct.childNodes[0]?.textContent || ct.textContent)
+    items.forEach((k,i) => kpis.push([i===0?section:'', clean(k.querySelector('.kl')?.textContent), clean(k.querySelector('.kv')?.textContent), clean(k.querySelector('.ks')?.textContent)]))
+  })
+  if(kpis.length){
+    doc.autoTable({ startY: y, head: [['Rubrique','Indicateur','Valeur','Détail']], body: kpis, theme: 'grid',
+      styles: {fontSize: 8.5, cellPadding: 1.6, textColor: DARK}, headStyles: {fillColor: DARK, textColor: 255},
+      alternateRowStyles: {fillColor: LGREY}, columnStyles: {0:{fontStyle:'bold', cellWidth: 45}, 1:{cellWidth: 80}, 2:{halign:'right', fontStyle:'bold', cellWidth: 35}},
+      margin: {left: 12, right: 12} })
+    y = doc.lastAutoTable.finalY + 8
+  }
+  // Détail
+  let head, body, title
+  if(mode === 'ads'){
+    title = 'Détail par publicité'
+    head = [['Publicité','Plateforme','Budget','Couverture','Impressions','Coût/1000 couv.','CTR','Interactions','Coût/inter.']]
+    body = (_orgLast.ads||[]).map(a => [txt(officielAdLabel(a.name)), a.platform==='instagram'?'Instagram':'Facebook', eur(a.spend), v(a.reach), v(a.impressions),
+      eur(a.reach>0?a.spend/a.reach*1000:0), a.ctr?a.ctr.toFixed(2).replace('.',',')+' %':'-', v(a.engagement), eur(a.costPerInter)])
+  } else {
+    const isIG = mode !== 'facebook'
+    title = 'Détail par contenu'
+    const rows = _orgLast.data.organic?.rows || []
+    head = isIG ? [['Date','Type','Contenu','Couverture','Vues',"J'aime",'Comm.','Partages','Enreg.','Interactions','Abonnés']]
+                : [['Date','Type','Contenu','Spectateurs','Clics','Réactions','Comm.','Partages','Interactions']]
+    body = rows.map(r => isIG
+      ? [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.views), v(r.likes), v(r.comments), v(r.shares), v(r.saved), v(r.interactions), v(r.follows)]
+      : [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.clicks), v(r.likes), v(r.comments), v(r.shares), v(r.interactions)])
+  }
+  if(body.length){
+    if(y > 170){ doc.addPage(); y = 15 }
+    doc.setTextColor(...DARK); doc.setFont('helvetica','bold'); doc.setFontSize(12)
+    doc.text(title + ' (' + body.length + ')', 12, y); y += 3
+    doc.autoTable({ startY: y, head, body, theme: 'grid',
+      styles: {fontSize: 7.5, cellPadding: 1.4, textColor: DARK, overflow: 'linebreak'}, headStyles: {fillColor: TEAL, textColor: 255},
+      alternateRowStyles: {fillColor: LGREY}, columnStyles: mode==='ads' ? {0:{cellWidth: 90}} : {2:{cellWidth: 95}},
+      margin: {left: 12, right: 12} })
+  }
+  // Pied de page
+  const n = doc.getNumberOfPages()
+  for(let i=1; i<=n; i++){ doc.setPage(i); doc.setFontSize(8); doc.setTextColor(...GREY); doc.text(`My Beers Audit — ${i}/${n}`, W-12, 205, {align:'right'}) }
+  const slug = clean(ORG.title).replace(/[^\p{L}\p{N}]+/gu,'_')
+  doc.save(`${slug}_${mode==='ads'?'Publicites':mode==='facebook'?'Facebook':'Instagram'}_${_orgLast.data?.since||isoLocal(new Date())}.pdf`)
 }
 
 // ── Officiel : espace « Publicités » — rendu + graphique comparatif ─────────
@@ -3316,7 +3468,7 @@ function officielBody(d) {
       <div class="ct">Couverture</div>
       <div class="kgrid">
         <div class="kc"><div class="kl">Couverture totale</div><div class="kv">${fmt(couvTotale)}</div><div class="ks">organique + sponsorisée</div></div>
-        <div class="kc"><div class="kl">Couverture organique</div><div class="kv">${fmt(org.reach)}</div><div class="ks">somme des contenus publiés${org.truncated?' (partiel)':''}</div></div>
+        <div class="kc"><div class="kl">${isIG?'Couverture organique':'Spectateurs organiques'}</div><div class="kv">${fmt(org.reach)}</div><div class="ks">somme des contenus publiés${org.truncated?' (partiel)':''}</div></div>
         <div class="kc"><div class="kl">Couverture sponsorisée</div><div class="kv">${fmt(ads.reach)}</div><div class="ks">pubs ${isIG?'Instagram':'Facebook'}</div></div>
         <div class="kc"><div class="kl">Couverture sponsorisée moyenne</div><div class="kv">${fmt(Math.round(couvSponsoMoy))}</div><div class="ks">par contenu sponsorisé</div></div>
         <div class="kc"><div class="kl">Coût / couverture</div><div class="kv">${fmtEur(coutCouv)}</div><div class="ks">pour 1 000 personnes touchées</div></div>
@@ -3357,9 +3509,10 @@ function officielBody(d) {
       <div class="ct">À savoir</div>
       <div style="font-size:12px;color:var(--tx2);line-height:1.7">
         • Les métriques <strong>organiques</strong> sont la somme des statistiques de chaque contenu publié dans la période (valeurs cumulées du contenu depuis sa publication).<br>
-        • Les métriques <strong>sponsorisées</strong> proviennent du compte publicitaire (${OFFICIEL.ad_account_id}), placements ${isIG?'Instagram uniquement':'Facebook (incl. Audience Network et Messenger, montants marginaux)'}.<br>
+        ${isIG?'':'• Sur Facebook, Meta ne fournit plus la <strong>couverture</strong> des publications : elle est remplacée par les <strong>spectateurs</strong> (personnes uniques ayant vu le contenu).<br>'}
+        • Les métriques <strong>sponsorisées</strong> proviennent du compte publicitaire (${ORG.ad_account_id}), placements ${isIG?'Instagram uniquement':'Facebook (incl. Audience Network et Messenger, montants marginaux)'}.<br>
         • Une <strong>publicité</strong> est comptée sur la plateforme de la publication qu'elle met en avant (post Instagram boosté → Instagram, post Facebook boosté → Facebook) ; les <strong>contenus sponsorisés</strong> sont dédoublonnés par nom. Les montants en € restent ventilés selon la diffusion réelle (les placements automatiques font déborder quelques euros sur l'autre plateforme).<br>
-        • Un relevé quotidien (followers Instagram et Facebook, couverture) est enregistré dans Supabase pour construire l'historique long terme.
+        ${ORG.key==='officiel'?"• Un relevé quotidien (followers Instagram et Facebook, couverture) est enregistré dans Supabase pour construire l'historique long terme.":''}
       </div>
     </div>`
 }
@@ -3372,7 +3525,7 @@ function officielPostsTable(d) {
   const dt = s => new Date(s).toLocaleDateString('fr-FR', {day:'2-digit', month:'2-digit', year:'2-digit'})
   const head = isIG
     ? '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th>Couverture</th><th>Vues</th><th>J\'aime</th><th>Comm.</th><th>Partages</th><th>Enreg.</th><th>Interactions</th><th>Abonnés</th>'
-    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th>Couverture</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
+    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th title="Personnes uniques ayant vu le contenu (métrique Meta qui remplace la couverture sur Facebook)">Spectateurs</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
   const body = rows.map(r => {
     const thumb = r.thumb ? `<img src="${escHtml(r.thumb)}" loading="lazy" style="width:42px;height:42px;object-fit:cover;border-radius:6px;display:block">` : '<div style="width:42px;height:42px;border-radius:6px;background:var(--bg3)"></div>'
     const caption = `<a href="${escHtml(r.permalink)}" target="_blank" style="color:var(--tx);text-decoration:none">${escHtml(r.caption)||'<span style="color:var(--tx3)">(sans texte)</span>'}</a>`
