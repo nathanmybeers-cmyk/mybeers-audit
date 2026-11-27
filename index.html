@@ -2805,14 +2805,14 @@ function officielChunks(since, until) {
 async function officielAdsSplit(since, until) {
   const tr = encodeURIComponent(`{"since":"${since}","until":"${until}"}`)
   const platOf = r => r.publisher_platform === 'instagram' ? 'instagram' : 'facebook'
-  const mk = () => ({spend:0, reach:0, engagement:0, sponsoredFollows:0, visits:0, nbAds:0, nbContents:0})
+  const mk = () => ({spend:0, reach:0, reachUnique:0, engagement:0, sponsoredFollows:0, visits:0, nbAds:0, nbContents:0})
   const out = {instagram: mk(), facebook: mk(), err: null}
   try {
     const acc = await fetchMeta(`${ORG.ad_account_id}/insights?fields=spend,reach,actions&breakdowns=publisher_platform&level=account&time_range=${tr}`, ORG.token)
     ;(acc.data||[]).forEach(r => {
       const o = out[platOf(r)]
       o.spend += parseFloat(r.spend)||0
-      o.reach += parseInt(r.reach)||0
+      o.reachUnique += parseInt(r.reach)||0 // personnes uniques sur l'ensemble des pubs (dédoublonné)
       o.engagement += getAction(r.actions,'post_engagement')
       o.sponsoredFollows += getAction(r.actions,'like') + getAction(r.actions,'follow')
     })
@@ -2822,13 +2822,16 @@ async function officielAdsSplit(since, until) {
       ;(camp.data||[]).forEach(c => { if(['LINK_CLICKS','OUTCOME_TRAFFIC'].includes(c.objective)) out[platOf(c)].visits += getAction(c.actions,'link_click') })
     } catch(e) { console.warn('[officiel] ads campaigns:', e.message) }
     // Comptage des publicités et des contenus (dédoublonnés par nom, suffixe plateforme retiré)
-    let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,spend&breakdowns=publisher_platform&level=ad&time_range=${tr}&limit=300`
+    let rows = [], url = `${ORG.ad_account_id}/insights?fields=ad_id,ad_name,spend,reach&breakdowns=publisher_platform&level=ad&time_range=${tr}&limit=300`
     while(url){
       const d = await fetchMeta(url, ORG.token)
       rows = rows.concat(d.data||[])
       url = officielNext(d)
       if(rows.length > 4000) break
     }
+    // Couverture sponsorisée = somme des couvertures pub par pub (même méthode que l'organique,
+    // qui additionne les contenus) — sinon on compare un total dédoublonné à une somme
+    rows.forEach(r => { out[platOf(r)].reach += parseInt(r.reach)||0 })
     const perAd = {}
     rows.forEach(r => {
       const s = parseFloat(r.spend)||0
@@ -3085,8 +3088,14 @@ async function officielFbPostInsights(posts, onProgress) {
     await Promise.all(batch.map(async p => {
       // « Spectateurs » = personnes uniques ayant vu le contenu (remplace la couverture sur Facebook)
       // « Vues » = nombre total d'affichages du contenu (une même personne peut compter plusieurs fois)
-      const [mv, mc, mvw] = await Promise.all([orgMetric(p.id, ORG.page_token, 'post_total_media_view_unique'), orgMetric(p.id, ORG.page_token, 'post_clicks'), orgMetric(p.id, ORG.page_token, 'post_media_view')])
-      const reach = mv?.values?.[0]?.value ?? null, clicks = mc?.values?.[0]?.value ?? null, views = mvw?.values?.[0]?.value ?? null
+      // Les spectateurs INCLUENT les personnes touchées par la pub (Meta ne les sépare pas) ;
+      // les vues, elles, sont séparées organique / pub (breakdown is_from_ads)
+      const [mv, mc, mvw] = await Promise.all([orgMetric(p.id, ORG.page_token, 'post_total_media_view_unique'), orgMetric(p.id, ORG.page_token, 'post_clicks'), orgMetric(p.id, ORG.page_token, 'post_media_view', '&breakdown=is_from_ads')])
+      const reach = mv?.values?.[0]?.value ?? null, clicks = mc?.values?.[0]?.value ?? null
+      const vv = mvw?.values || []
+      const viewsOrg = mvw ? vv.filter(x => String(x.is_from_ads) === '0').reduce((a,x)=>a+(x.value||0),0) : null
+      const viewsPaid = mvw ? vv.filter(x => String(x.is_from_ads) === '1').reduce((a,x)=>a+(x.value||0),0) : null
+      const views = mvw ? viewsOrg + viewsPaid : null
       const reactions = p.reactions?.summary?.total_count||0
       const comments = p.comments?.summary?.total_count||0
       const shares = p.shares?.count||0
@@ -3094,7 +3103,7 @@ async function officielFbPostInsights(posts, onProgress) {
       rows.push({
         id: p.id, date: p.created_time, type: typeMap[mt]||(mt?mt.charAt(0).toUpperCase()+mt.slice(1):'Post'),
         caption: (p.message||'').slice(0,90), permalink: p.permalink_url||'', thumb: p.full_picture||'',
-        reach, views, clicks, likes: reactions, comments, shares,
+        reach, views, viewsOrg, viewsPaid, boosted: (viewsPaid||0) > 0, clicks, likes: reactions, comments, shares,
         interactions: reactions + comments + shares
       })
     }))
@@ -3102,7 +3111,10 @@ async function officielFbPostInsights(posts, onProgress) {
   }
   rows.sort((a,b) => b.date.localeCompare(a.date))
   const sum = k => rows.reduce((a,r) => a + (r[k]||0), 0)
-  return {rows, reach: sum('reach'), interactions: sum('interactions'), analyzed: rows.length, truncated: posts.length > MAXM}
+  // Spectateurs organiques : uniquement les posts non boostés (pour un post boosté, Meta mélange organique et pub)
+  const notBoosted = rows.filter(r => !r.boosted)
+  return {rows, reach: notBoosted.reduce((a,r)=>a+(r.reach||0),0), reachAll: sum('reach'), nbBoosted: rows.length - notBoosted.length,
+    viewsOrg: sum('viewsOrg'), viewsPaid: sum('viewsPaid'), interactions: sum('interactions'), analyzed: rows.length, truncated: posts.length > MAXM}
 }
 
 async function loadOfficielFacebook(since, until, prog) {
@@ -3123,16 +3135,16 @@ async function loadOfficielFacebook(since, until, prog) {
 
 // ── Officiel : chargement + cache ───────────────────────────────────────────
 async function loadOfficielData(force) {
-  const cacheKey = `off6_${officielPlatform}_${currentPeriod}`
+  const cacheKey = `off7_${officielPlatform}_${currentPeriod}`
   if(!force){ const c = DB.getCache(ORG.key, cacheKey); if(c) return c }
   const complete = officielPeriodComplete(currentPeriod)
-  const sbKey = `${orgSbPrefix()}data_v3_${officielPlatform}_${currentPeriod}`
+  const sbKey = `${orgSbPrefix()}data_v4_${officielPlatform}_${currentPeriod}`
   // Période passée complète (immuable) : servie depuis Supabase, aucun appel Meta
   if(!force && complete){ const sb = await officielCacheGet(sbKey); if(sb){ DB.setCache(ORG.key, cacheKey, sb); return sb } }
   const {since, until} = officielRange()
   const prog = t => { const el = document.getElementById('off-progress'); if(el) el.textContent = t }
   // Pubs : un seul fetch pour les deux plateformes, cache séparé
-  const adsKey = 'ads4_' + currentPeriod
+  const adsKey = 'ads5_' + currentPeriod
   let adsSplit = force ? null : DB.getCache(ORG.key, adsKey)
   if(!adsSplit){
     prog('Données publicitaires…')
@@ -3341,10 +3353,10 @@ function exportOrgPDF() {
     title = 'Détail par contenu'
     const rows = _orgLast.data.organic?.rows || []
     head = isIG ? [['Date','Type','Contenu','Couverture','Vues',"J'aime",'Comm.','Partages','Enreg.','Interactions','Abonnés']]
-                : [['Date','Type','Contenu','Spectateurs','Vues','Clics','Réactions','Comm.','Partages','Interactions']]
+                : [['Date','Type','Contenu','Spectateurs (org.+pub)','Vues org.','Vues pub','Clics','Réactions','Comm.','Partages','Interactions']]
     body = rows.map(r => isIG
       ? [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.views), v(r.likes), v(r.comments), v(r.shares), v(r.saved), v(r.interactions), v(r.follows)]
-      : [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.views), v(r.clicks), v(r.likes), v(r.comments), v(r.shares), v(r.interactions)])
+      : [dt(r.date), r.type, txt(r.caption)||'(sans texte)', v(r.reach), v(r.viewsOrg), v(r.viewsPaid), v(r.clicks), v(r.likes), v(r.comments), v(r.shares), v(r.interactions)])
   }
   if(body.length){
     if(y > 170){ doc.addPage(); y = 15 }
@@ -3482,6 +3494,7 @@ function officielBody(d) {
   const ads = d.ads, org = d.organic
   const orgInter = isIG ? org.interactions : org.interactions
   const couvTotale = org.reach + ads.reach
+  const uniq = ads.reachUnique ? `${fmt(ads.reachUnique)} personnes uniques sur toutes les pubs` : ''
   const interTotale = orgInter + ads.engagement
   const folActifs = d.fol.follows - d.fol.unfollows
   const couvSponsoMoy = ads.nbContents > 0 ? ads.reach / ads.nbContents : 0
@@ -3504,16 +3517,26 @@ function officielBody(d) {
         <div class="kc"><div class="kl">Budget dépensé</div><div class="kv">${fmtEur(ads.spend)}</div><div class="ks">placements ${isIG?'Instagram':'Facebook'}</div></div>
       </div>
     </div>
-    <div class="card" style="margin-bottom:1.25rem">
+    ${isIG ? `<div class="card" style="margin-bottom:1.25rem">
       <div class="ct">Couverture</div>
       <div class="kgrid">
-        <div class="kc"><div class="kl">Couverture totale</div><div class="kv">${fmt(couvTotale)}</div><div class="ks">organique + sponsorisée</div></div>
-        <div class="kc"><div class="kl">${isIG?'Couverture organique':'Spectateurs organiques'}</div><div class="kv">${fmt(org.reach)}</div><div class="ks">somme des contenus publiés${org.truncated?' (partiel)':''}</div></div>
-        <div class="kc"><div class="kl">Couverture sponsorisée</div><div class="kv">${fmt(ads.reach)}</div><div class="ks">pubs ${isIG?'Instagram':'Facebook'}</div></div>
+        <div class="kc"><div class="kl">Couverture totale</div><div class="kv">${fmt(couvTotale)}</div><div class="ks">organique + sponsorisée (somme par contenu)</div></div>
+        <div class="kc"><div class="kl">Couverture organique</div><div class="kv">${fmt(org.reach)}</div><div class="ks">somme des contenus publiés (hors pub)${org.truncated?' (partiel)':''}</div></div>
+        <div class="kc"><div class="kl">Couverture sponsorisée</div><div class="kv">${fmt(ads.reach)}</div><div class="ks">somme des pubs Instagram${uniq?'<br>'+uniq:''}</div></div>
         <div class="kc"><div class="kl">Couverture sponsorisée moyenne</div><div class="kv">${fmt(Math.round(couvSponsoMoy))}</div><div class="ks">par contenu sponsorisé</div></div>
         <div class="kc"><div class="kl">Coût / couverture</div><div class="kv">${fmtEur(coutCouv)}</div><div class="ks">pour 1 000 personnes touchées</div></div>
       </div>
-    </div>
+    </div>` : `<div class="card" style="margin-bottom:1.25rem">
+      <div class="ct">Couverture & vues</div>
+      <div class="kgrid">
+        <div class="kc"><div class="kl">Vues organiques</div><div class="kv">${fmt(org.viewsOrg)}</div><div class="ks">affichages hors pub (somme des publications)</div></div>
+        <div class="kc"><div class="kl">Vues sponsorisées</div><div class="kv">${fmt(org.viewsPaid)}</div><div class="ks">affichages venant des pubs</div></div>
+        <div class="kc"><div class="kl">Spectateurs organiques</div><div class="kv">${fmt(org.reach)}</div><div class="ks">publications non boostées uniquement (${fmt(org.analyzed - (org.nbBoosted||0))} sur ${fmt(org.analyzed)})</div></div>
+        <div class="kc"><div class="kl">Couverture sponsorisée</div><div class="kv">${fmt(ads.reach)}</div><div class="ks">somme des pubs Facebook${uniq?'<br>'+uniq:''}</div></div>
+        <div class="kc"><div class="kl">Couverture sponsorisée moyenne</div><div class="kv">${fmt(Math.round(couvSponsoMoy))}</div><div class="ks">par contenu sponsorisé</div></div>
+        <div class="kc"><div class="kl">Coût / couverture</div><div class="kv">${fmtEur(coutCouv)}</div><div class="ks">pour 1 000 personnes touchées</div></div>
+      </div>
+    </div>`}
     <div class="card" style="margin-bottom:1.25rem">
       <div class="ct">Interactions</div>
       <div class="kgrid">
@@ -3549,7 +3572,8 @@ function officielBody(d) {
       <div class="ct">À savoir</div>
       <div style="font-size:12px;color:var(--tx2);line-height:1.7">
         • Les métriques <strong>organiques</strong> sont la somme des statistiques de chaque contenu publié dans la période (valeurs cumulées du contenu depuis sa publication).<br>
-        ${isIG?'':'• Sur Facebook, Meta ne fournit plus la <strong>couverture</strong> des publications : elle est remplacée par les <strong>spectateurs</strong> (personnes uniques ayant vu le contenu).<br>'}
+        ${isIG?'':"• Sur Facebook, Meta ne fournit plus la <strong>couverture</strong> des publications : elle est remplacée par les <strong>spectateurs</strong>, qui <strong>incluent les personnes touchées par la pub</strong> quand le post est boosté. Seules les <strong>vues</strong> sont séparées organique / pub par Meta : les spectateurs organiques ne sont donc comptés que sur les posts non boostés.<br>"}
+        • La <strong>couverture sponsorisée</strong> est la somme des couvertures pub par pub, comme l'organique est la somme des contenus. Le nombre de personnes uniques sur l'ensemble des pubs (une personne qui voit plusieurs pubs comptée une fois) est indiqué en dessous.<br>
         • Les métriques <strong>sponsorisées</strong> proviennent du compte publicitaire (${ORG.ad_account_id}), placements ${isIG?'Instagram uniquement':'Facebook (incl. Audience Network et Messenger, montants marginaux)'}.<br>
         • Une <strong>publicité</strong> est comptée sur la plateforme de la publication qu'elle met en avant (post Instagram boosté → Instagram, post Facebook boosté → Facebook) ; les <strong>contenus sponsorisés</strong> sont dédoublonnés par nom. Les montants en € restent ventilés selon la diffusion réelle (les placements automatiques font déborder quelques euros sur l'autre plateforme).<br>
         ${ORG.key==='officiel'?"• Un relevé quotidien (followers Instagram et Facebook, couverture) est enregistré dans Supabase pour construire l'historique long terme.":''}
@@ -3565,13 +3589,13 @@ function officielPostsTable(d) {
   const dt = s => new Date(s).toLocaleDateString('fr-FR', {day:'2-digit', month:'2-digit', year:'2-digit'})
   const head = isIG
     ? '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th>Couverture</th><th>Vues</th><th>J\'aime</th><th>Comm.</th><th>Partages</th><th>Enreg.</th><th>Interactions</th><th>Abonnés</th>'
-    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th title="Personnes uniques ayant vu le contenu (métrique Meta qui remplace la couverture sur Facebook)">Spectateurs</th><th title="Nombre total d\'affichages du contenu">Vues</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
+    : '<th></th><th>Date</th><th>Type</th><th style="text-align:left">Contenu</th><th title="Personnes uniques ayant vu le contenu, organique + pub (Meta ne les sépare pas)">Spectateurs</th><th title="Affichages hors pub">Vues org.</th><th title="Affichages venant des pubs">Vues pub</th><th>Clics</th><th>Réactions</th><th>Comm.</th><th>Partages</th><th>Interactions</th>'
   const body = rows.map(r => {
     const thumb = r.thumb ? `<img src="${escHtml(r.thumb)}" loading="lazy" style="width:42px;height:42px;object-fit:cover;border-radius:6px;display:block">` : '<div style="width:42px;height:42px;border-radius:6px;background:var(--bg3)"></div>'
     const caption = `<a href="${escHtml(r.permalink)}" target="_blank" style="color:var(--tx);text-decoration:none">${escHtml(r.caption)||'<span style="color:var(--tx3)">(sans texte)</span>'}</a>`
     return isIG
       ? `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}</td><td>${v(r.views)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td>${v(r.saved)}</td><td><strong>${v(r.interactions)}</strong></td><td>${v(r.follows)}</td></tr>`
-      : `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}</td><td>${v(r.views)}</td><td>${v(r.clicks)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td><strong>${v(r.interactions)}</strong></td></tr>`
+      : `<tr><td>${thumb}</td><td style="white-space:nowrap">${dt(r.date)}</td><td>${r.type}</td><td class="tal" style="max-width:320px;font-size:11px;line-height:1.4">${caption}</td><td>${v(r.reach)}${r.boosted?'<div style="font-size:9px;color:var(--tx3)">dont pub</div>':''}</td><td>${v(r.viewsOrg)}</td><td>${v(r.viewsPaid)}</td><td>${v(r.clicks)}</td><td>${v(r.likes)}</td><td>${v(r.comments)}</td><td>${v(r.shares)}</td><td><strong>${v(r.interactions)}</strong></td></tr>`
   }).join('')
   return `<div class="card" style="margin-bottom:1.25rem">
     <div class="ct">Détail par contenu <span style="font-weight:400;font-size:11px;color:var(--tx3)">— ${rows.length} contenu${rows.length>1?'s':''}${d.organic.truncated?' (250 premiers analysés)':''} — statistiques organiques cumulées</span></div>
