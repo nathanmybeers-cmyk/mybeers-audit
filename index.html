@@ -2074,7 +2074,13 @@ function renderAdsTab(data, pdv, allData) {
       <div class="kc"><div class="kl">CPR</div><div class="kv">${fmtE(cpr)}</div></div>
     </div>
     <div class="card" style="margin-bottom:1.25rem">
-      <div class="ct">Budget par type — ${periodLabel2}</div>
+      <div class="ct" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>Budget par type — ${periodLabel2}</span>
+        <span id="ads-chart-modes" style="display:flex;gap:6px">
+          <button class="btn btn-sm${_adsChartMode==='cat'?' btn-primary':''}" data-m="cat" onclick="setAdsChartMode('cat')">Par catégorie</button>
+          <button class="btn btn-sm${_adsChartMode==='anim'?' btn-primary':''}" data-m="anim" onclick="setAdsChartMode('anim')">Par animation</button>
+        </span>
+      </div>
       <div class="chart-wrap" style="height:220px"><canvas id="ads-chart" role="img" aria-label="Budget par type">Données publicitaires.</canvas></div>
     </div>
     ${(()=>{
@@ -2124,17 +2130,31 @@ function renderAdsTab(data, pdv, allData) {
     </div>`
 }
 
+// Graphique budget : « Par catégorie » (toutes les animations d'un même type cumulées, tri décroissant)
+// ou « Par animation » (une barre par type + date de fin, comme avant)
+let _adsChartMode = (()=>{ try{ return localStorage.getItem('rsf_adschart') || 'cat' }catch(e){ return 'cat' } })()
+let _adsChartRows = []
+function setAdsChartMode(m) {
+  _adsChartMode = m
+  try{ localStorage.setItem('rsf_adschart', m) }catch(e){}
+  document.querySelectorAll('#ads-chart-modes button').forEach(b => b.classList.toggle('btn-primary', b.dataset.m === m))
+  drawAdsChart(_adsChartRows)
+}
 function drawAdsChart(rows) {
+  _adsChartRows = rows || []
   const ctx = document.getElementById('ads-chart'); if(!ctx) return
-  // Agréger budget par type + date de fin
+  const byCat = _adsChartMode === 'cat'
   const byType = {}
-  rows.forEach(r => {
+  _adsChartRows.forEach(r => {
     const type = r._type || 'Divers'
-    const label = `${type}\n${fmtD(r.date_stop)}`
-    if(!byType[label]) byType[label] = {type, spend:0}
+    const label = byCat ? type : `${type}\n${fmtD(r.date_stop)}`
+    if(!byType[label]) byType[label] = {type, spend:0, ads:0, anims:new Set()}
     byType[label].spend += parseFloat(r.spend)||0
+    byType[label].ads++
+    byType[label].anims.add(r.date_stop)
   })
-  const labels = Object.keys(byType)
+  let labels = Object.keys(byType)
+  if(byCat) labels.sort((a,b) => byType[b].spend - byType[a].spend)
   const values = labels.map(l=>parseFloat(byType[l].spend.toFixed(2)))
   const colorMap = {
     'Apéro Quiz':'#EF9F27','Apéro Concert':'#EF9F27','Beer Pong':'#EF9F27',
@@ -2151,9 +2171,13 @@ function drawAdsChart(rows) {
     data:{ labels, datasets:[{ label:'Budget (€)', data:values, backgroundColor:colors }] },
     options:{
       responsive:true, maintainAspectRatio:false,
-      plugins:{legend:{display:false}},
+      plugins:{legend:{display:false}, tooltip:{callbacks:{
+        title: items => byType[items[0].label].type,
+        label: it => ` ${it.parsed.y.toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:2})} €`,
+        afterLabel: it => { const g = byType[it.label]; return byCat ? `${g.anims.size} animation${g.anims.size>1?'s':''} · ${g.ads} pub${g.ads>1?'s':''}` : `${g.ads} pub${g.ads>1?'s':''}` }
+      }}},
       scales:{
-        x:{ticks:{font:{size:9},maxRotation:45,autoSkip:false},grid:{display:false}},
+        x:{ticks:{font:{size:byCat?10:9},maxRotation:45,autoSkip:false},grid:{display:false}},
         y:{ticks:{font:{size:10},callback:v=>v+'€'},grid:{color:'rgba(128,128,128,0.1)'}}
       }
     }
