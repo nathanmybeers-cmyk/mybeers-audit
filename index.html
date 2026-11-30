@@ -936,6 +936,7 @@ function navAgence(id) {
   if(currentRole !== 'admin') return
   if(window.innerWidth <= 768) closeSidebar()
   _agenceActive = id
+  currentTypeFilter = null
   document.querySelectorAll('.ni[data-v]').forEach(e=>e.classList.remove('active'))
   document.querySelectorAll('.pdv-item').forEach(e=>e.classList.toggle('active', e.dataset.agence===id))
   const pdv = (sheetConfig||DB.cfg).find(p=>p.id===id)
@@ -1417,13 +1418,21 @@ async function loadAds(pdv, force, period) {
 
     // Pubs vidéo (reels) : la Soirée attend 3 j pour un reel, 7 j pour un post
     const videoIds = new Set()
+    const thumbMap = {} // aperçu (vignette + lien) de la publication mise en avant, par campagne
     for (const accountId of accountIds) {
-      let vurl = `${accountId}/ads?fields=campaign_id,creative{object_type}&effective_status=${ST_ALL}&limit=500`
+      let vurl = `${accountId}/ads?fields=campaign_id,creative{object_type,thumbnail_url,instagram_permalink_url,effective_object_story_id}&effective_status=${ST_ALL}&limit=500`
       let guard = 0
       while(vurl && guard++ < 20) {
         try {
           const d = await fetchMeta(vurl, pdv.fb_token)
-          ;(d.data||[]).forEach(ad => { if(ad.creative?.object_type === 'VIDEO') videoIds.add(ad.campaign_id) })
+          ;(d.data||[]).forEach(ad => {
+            const c = ad.creative || {}
+            if(c.object_type === 'VIDEO') videoIds.add(ad.campaign_id)
+            if(c.thumbnail_url && !thumbMap[ad.campaign_id]) thumbMap[ad.campaign_id] = {
+              thumb: c.thumbnail_url,
+              link: c.instagram_permalink_url || (c.effective_object_story_id ? 'https://www.facebook.com/' + c.effective_object_story_id : '')
+            }
+          })
           vurl = d.paging?.next ? d.paging.next.replace(/https:\/\/graph\.facebook\.com\/v[\d.]+\//,'').replace(/&access_token=[^&]+/,'') : null
         } catch(e){ console.warn('[reel] ads:', e.message); break }
       }
@@ -1435,6 +1444,8 @@ async function loadAds(pdv, force, period) {
         ...r,
         _continuous: continuousIds.has(r.campaign_id),
         _video: videoIds.has(r.campaign_id),
+        _thumb: thumbMap[r.campaign_id]?.thumb || '',
+        _link: thumbMap[r.campaign_id]?.link || '',
         _platforms: [...(platMap[r.campaign_id] || [])],
         campaign_name: camp.name || r.campaign_id || '—',
         date_start: camp.start_time ? camp.start_time.split('T')[0] : null,
@@ -1891,6 +1902,7 @@ function getFiltered(data30d, dataAll) {
 
 // ── TAB ADS ────────────────────────────────────────────────────────────────
 function renderAdsTab(data, pdv, allData) {
+  const showThumb = ORG.pdvId === pdv.id // aperçu photo dans la vue Agence de com
   if(!pdv.ad_account_id||!pdv.fb_token) return `<div class="card"><div class="warn-box">Compte publicitaire non configuré.</div></div>`
   if(!data) return `<div class="card"><p class="empty">Aucune donnée.</p></div>`
   if(data.error) return `<div class="card"><div class="warn-box"><strong>Erreur API :</strong> ${data.error}</div></div>`
@@ -2046,7 +2058,7 @@ function renderAdsTab(data, pdv, allData) {
     return `<tr style="cursor:pointer;${rowBg}" onclick="toggleAudienceRow(this,'${r.campaign_id}','${pdv.id}')">
       <td>${statutBadge}</td>
       <td>${platBadge}</td>
-      <td class="tal" title="${r.campaign_name||''}${r._continuous?' — programmée en continu (sans date de fin)':''}">${name}${(r.campaign_name||'').length>50?'…':''}</td>
+      <td class="tal" title="${r.campaign_name||''}${r._continuous?' — programmée en continu (sans date de fin)':''}">${showThumb?`<div style="display:flex;align-items:center;gap:8px">${r._thumb?`<a href="${escHtml(r._link||r._thumb)}" target="_blank" onclick="event.stopPropagation()"><img src="${escHtml(r._thumb)}" loading="lazy" onerror="this.style.visibility='hidden'" style="width:38px;height:38px;object-fit:cover;border-radius:6px;display:block;flex-shrink:0"></a>`:'<div style="width:38px;height:38px;border-radius:6px;background:var(--bg3);flex-shrink:0"></div>'}<span>${name}${(r.campaign_name||'').length>50?'…':''}</span></div>`:`${name}${(r.campaign_name||'').length>50?'…':''}`}</td>
       <td><span class="badge ${tc}">${type}</span></td>
       <td>${fmtD(r.date_start)}</td>
       <td>${fmtD(r.date_stop)}</td>
@@ -3204,6 +3216,7 @@ function officielPeriodLabel() {
 function officielSetPlatform(p) {
   if(officielPlatform === p) return
   officielPlatform = p
+  currentTypeFilter = null
   localStorage.setItem('rsf_off_platform', p)
   renderOfficiel(false)
 }
@@ -3235,13 +3248,14 @@ async function renderOfficiel(force, period) {
   if(ORG.key === 'officiel' ? (currentRole !== 'admin' && currentRole !== 'cm') : currentRole !== 'admin') return
   if(period) currentPeriod = period
   _orgLast = null
-  if(currentPeriod === 'max') currentPeriod = '30d' // ancien bouton retiré
+  if(currentPeriod === 'max' && !(ORG.pdvId && officielPlatform === 'ads')) currentPeriod = '30d' // ancien bouton retiré (gardé pour l'audit pubs d'un établissement)
   const isRange = currentPeriod.startsWith('range:')
   const isMonthYear = currentPeriod.startsWith('year-') || /^\d{4}-\d{1,2}$/.test(currentPeriod)
   // L'onglet Avis Google n'existe que pour un établissement (Agence de com)
   if(officielPlatform === 'gmb' && !ORG.pdvId) officielPlatform = 'instagram'
   const mode = officielPlatform // 'instagram' | 'facebook' | 'ads' | 'gmb'
   const isGmb = mode === 'gmb'
+  const isAudit = mode === 'ads' && !!ORG.pdvId
   const titleSuffix = isGmb ? 'Avis Google' : mode === 'ads' ? 'Publicités' : mode === 'facebook' ? 'Page Facebook' : ORG.igLabel
   const bodyClass = mode === 'ads' ? 'off-ads' : mode === 'facebook' ? 'off-fb' : 'off-ig'
   document.getElementById('main').innerHTML = `
@@ -3250,7 +3264,7 @@ async function renderOfficiel(force, period) {
       <div style="display:flex;gap:8px;align-items:center">
         <span id="off-cache-ts" style="font-size:11px;color:var(--tx3)"></span>
         <button class="btn" onclick="renderOfficiel(true)">Actualiser</button>
-        ${isGmb?'':`<button class="btn btn-primary" onclick="exportOrgPDF()" style="background:var(--green);color:#fff;border-color:var(--green)">⬇ PDF</button>`}
+        ${isGmb?'':`<button class="btn btn-primary" onclick="${isAudit?`exportPDF('${ORG.pdvId}')`:'exportOrgPDF()'}" style="background:var(--green);color:#fff;border-color:var(--green)">⬇ PDF</button>`}
       </div>
     </div>
     <div class="tabs">
@@ -3259,7 +3273,7 @@ async function renderOfficiel(force, period) {
       <div class="tab tab-ads${mode==='ads'?' active':''}" onclick="officielSetPlatform('ads')">Publicités</div>
       ${ORG.pdvId?`<div class="tab tab-gmb${isGmb?' active':''}" onclick="officielSetPlatform('gmb')">Avis Google</div>`:''}
     </div>
-    <div style="display:${isGmb?'none':'flex'};gap:6px;margin-bottom:1rem;align-items:center;flex-wrap:wrap">
+    <div style="display:${(isGmb||isAudit)?'none':'flex'};gap:6px;margin-bottom:1rem;align-items:center;flex-wrap:wrap">
       <span style="font-size:12px;color:var(--tx2)">Période :</span>
       <button class="btn btn-sm${currentPeriod==='30d'?' btn-primary':''}" onclick="changePeriod('__officiel__','30d')">30 derniers jours</button>
       <button class="btn btn-sm${isMonthYear?' btn-primary':''}" onclick="openOfficielMonthPicker()">${isMonthYear?officielPeriodLabel():'Résultats mensuels'} ▾</button>
@@ -3275,6 +3289,29 @@ async function renderOfficiel(force, period) {
       body.innerHTML = '<div id="dash-tab-body"></div>'
       await renderAvisGoogleTab(pdv, force)
       const ts = document.getElementById('off-cache-ts'), t = pdv.gmb_place_id && DB.getCacheTs('gmb', pdv.gmb_place_id)
+      if(ts && t) ts.textContent = 'Mis à jour le ' + new Date(t).toLocaleDateString('fr-FR')
+      return
+    }
+    if(isAudit){
+      // Même tableau que l'audit classique : catégories, filtres, règles (durée, budget, objectif), graphique
+      const pdv = (sheetConfig || DB.cfg).find(x => x.id === ORG.pdvId)
+      if(!pdv) return
+      Object.values(charts).forEach(c=>{ try{c.destroy()}catch(e){} }); charts={}
+      const isRangePeriod = currentPeriod.startsWith('range:')
+      const p30d = !isRangePeriod && !DB.getCache(pdv.id,'ads_30d') ? loadAds(pdv,false,'30d') : null
+      const noThumb = d => Array.isArray(d) && d.length && d.every(r => r._thumb === undefined) // cache antérieur aux vignettes
+      let ads = await loadAds(pdv, force, currentPeriod)
+      if(p30d) await p30d
+      if(noThumb(ads)) ads = await loadAds(pdv, true, currentPeriod)
+      let adsAll = isRangePeriod ? ads : (currentPeriod!=='30d' ? await loadAds(pdv,false,'max') : (DB.getCache(pdv.id,'ads_max')||ads))
+      if(noThumb(adsAll) && adsAll !== ads) adsAll = await loadAds(pdv, true, 'max')
+      if(officielPlatform !== 'ads' || ORG.pdvId !== pdv.id) return
+      const body = document.getElementById('off-body')
+      if(!body) return
+      body.innerHTML = `<div id="dash-tab-body"><div id="t-ads">${renderAdsTab(ads, pdv, adsAll)}</div></div>`
+      setTimeout(()=>{ if(adsAll && !adsAll.error && Array.isArray(adsAll)) drawAdsChart(computeTypes(getFiltered(ads, adsAll))) }, 100)
+      _orgLast = {mode: 'audit'}
+      const ts = document.getElementById('off-cache-ts'), t = DB.getCacheTs(pdv.id, 'ads_'+currentPeriod)
       if(ts && t) ts.textContent = 'Mis à jour le ' + new Date(t).toLocaleDateString('fr-FR')
       return
     }
@@ -3613,6 +3650,7 @@ function changePeriod(pdvId, period) {
   currentTypeFilter = null
   currentPeriod = period
   if(pdvId === '__officiel__') renderOfficiel(false, period)
+  else if(ORG.pdvId === pdvId) renderOfficiel(false, period) // audit pubs affiché dans la vue Agence de com
   else renderDash(pdvId, false, period)
 }
 
