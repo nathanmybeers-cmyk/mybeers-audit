@@ -1370,7 +1370,11 @@ async function loadAds(pdv, force, period) {
     let insightParams
     if(period==='max') insightParams=`time_range={"since":"${since}","until":"${until}"}`
     else if(period&&period.startsWith('range:')){const p=period.split(':');insightParams=`time_range={"since":"${p[1]}","until":"${p[2]}"}`}
-    else insightParams=`date_preset=last_30d`
+    else {
+      // 30 derniers jours AUJOURD'HUI INCLUS (date_preset=last_30d s'arrête à hier → boosts du jour absents)
+      const d30 = new Date(); d30.setDate(d30.getDate() - 29)
+      insightParams=`time_range={"since":"${isoLocal(d30)}","until":"${isoLocal(new Date())}"}`
+    }
     let insights = []
     for (const accountId of accountIds) {
       let iurl = `${accountId}/insights?fields=campaign_id,objective,spend,reach,impressions,actions&${insightParams}&level=campaign&limit=50`
