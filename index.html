@@ -721,7 +721,8 @@ const RULES = {
   'Karaoke':       { budget: 45,   days: { other: 5 } },
   'Poker':         { budget: 25,   days: { other: 5 } },
   'SBK':           { budget: 45.5, days: { other: 7 } },
-  'Soirée':        { budget: 161,  days: { event: 14, post: 7, reel: 3 } }, // évènement FB 77 € + post IG 63 € + reel IG 21 €
+  // Soirée : chaque pub est jugée SEULE sur la cible de son format (pas de cumul par soirée)
+  'Soirée':        { budget: { event: 77, post: 63, reel: 21 }, perAd: true, days: { event: 14, post: 7, reel: 3 } }, // évènement FB · post IG · reel IG
   'Beer Pong':     { budget: 49,   days: { other: 7 } },
   'Cornhole':      { budget: 25,   days: { other: 5 } },
   'Fléchettes':    { budget: 30,   days: { other: 5 } },
@@ -743,19 +744,29 @@ function ruleBudgetTotal(r) {
   const d = adDays(r)
   return r.daily_budget && d ? r.daily_budget * d : null
 }
+// Format d'une pub : évènement Facebook, reel (vidéo) ou post
+const ruleFormat = r => r.objective === 'EVENT_RESPONSES' ? 'event' : r._video ? 'reel' : 'post'
+// Budget cible applicable à une pub (cible par format si la règle en définit plusieurs)
+function ruleBudgetTarget(r) {
+  const b = RULES[r._type]?.budget
+  if(b === undefined) return undefined
+  return typeof b === 'number' ? b : b[ruleFormat(r)]
+}
 const ruleBudgetCls = ratio => ratio >= 0.9 ? 'bg' : ratio >= 0.7 ? 'ba' : 'br'
-// Budget par animation : regroupe type + date de fin → { campaign_id: { cls, total, cible } }
+// Budget par animation : regroupe type + date de fin → { campaign_id: { cls, total, cible, perAd } }
+// (règle perAd, ex. Soirée : chaque pub est son propre groupe, comparée à la cible de son format)
 function ruleBudgetGroups(rows) {
   const groups = {}
   rows.forEach(r => {
-    const cible = RULES[r._type]?.budget; if(!cible) return
-    const key = `${r._type}_${r.date_stop}`
-    if(!groups[key]) groups[key] = { cible, total: 0, ids: [] }
+    const cible = ruleBudgetTarget(r); if(!cible) return
+    const perAd = !!RULES[r._type].perAd
+    const key = perAd ? `pub_${r.campaign_id}` : `${r._type}_${r.date_stop}`
+    if(!groups[key]) groups[key] = { cible, total: 0, ids: [], perAd }
     const bt = ruleBudgetTotal(r); if(bt) groups[key].total += bt
     groups[key].ids.push(r.campaign_id)
   })
   const out = {}
-  Object.values(groups).forEach(g => { const cls = g.total ? ruleBudgetCls(g.total/g.cible) : null; g.ids.forEach(id => { out[id] = { cls, total: g.total, cible: g.cible } }) })
+  Object.values(groups).forEach(g => { const cls = g.total ? ruleBudgetCls(g.total/g.cible) : null; g.ids.forEach(id => { out[id] = { cls, total: g.total, cible: g.cible, perAd: g.perAd } }) })
   return out
 }
 // Scores de synthèse (durée, budget) sur un ensemble de pubs typées
@@ -1014,14 +1025,14 @@ function rulesTableHtml() {
   const rows = Object.entries(RULES).map(([type, ru]) => `<tr>
       <td class="tal"><span class="badge ${TYPE_COLORS[type]||'bb'}">${type}</span></td>
       <td class="tal">${daysLabel(ru.days)}</td>
-      <td><strong>${eur(ru.budget)}</strong></td>
+      <td>${typeof ru.budget === 'number' ? `<strong>${eur(ru.budget)}</strong>` : `Évènement FB <strong>${eur(ru.budget.event)}</strong> · Post <strong>${eur(ru.budget.post)}</strong> · Reel <strong>${eur(ru.budget.reel)}</strong><div style="font-size:10px;color:var(--tx3)">par pub, sans cumul</div>`}</td>
     </tr>`).join('')
   const sansRegle = Object.keys(TYPE_COLORS).filter(t => !RULES[t])
   return `<div class="tbl-wrap"><table class="t">
       <thead><tr><th style="text-align:left">Animation</th><th style="text-align:left">Anticipation minimale</th><th>Budget cible</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
-    <div style="font-size:11px;color:var(--tx3);margin-top:6px">Le budget cible est le total de toutes les pubs de l'animation (Facebook + Instagram, évènement + post + reel). Sans règle d'anticipation ni de budget : ${sansRegle.join(', ')}.</div>`
+    <div style="font-size:11px;color:var(--tx3);margin-top:6px">Le budget cible est le total de toutes les pubs de l'animation (Facebook + Instagram, évènement + post + reel), sauf pour la Soirée : chaque pub y est comparée seule à la cible de son format. Sans règle d'anticipation ni de budget : ${sansRegle.join(', ')}.</div>`
 }
 
 function renderAccueil() {
@@ -1424,9 +1435,10 @@ async function loadAds(pdv, force, period) {
     const videoIds = new Set()
     const thumbMap = {} // aperçu (vignette + lien) de la publication mise en avant, par campagne
     for (const accountId of accountIds) {
-      let vurl = `${accountId}/ads?fields=campaign_id,creative{object_type,thumbnail_url,instagram_permalink_url,effective_object_story_id}&effective_status=${ST_ALL}&limit=500`
+      // limit=100 : au-delà, Meta refuse la requête sur les gros comptes (« reduce the amount of data »)
+      let vurl = `${accountId}/ads?fields=campaign_id,creative{object_type,thumbnail_url,instagram_permalink_url,effective_object_story_id}&effective_status=${ST_ALL}&limit=100`
       let guard = 0
-      while(vurl && guard++ < 20) {
+      while(vurl && guard++ < 100) {
         try {
           const d = await fetchMeta(vurl, pdv.fb_token)
           ;(d.data||[]).forEach(ad => {
@@ -2010,7 +2022,7 @@ function renderAdsTab(data, pdv, allData) {
     if(budgetTotal !== null) {
       const entry = budgetBadgeMap[r.campaign_id]
       budgetDisplay = entry && entry.cls
-        ? `<span class="badge ${entry.cls}" title="Animation : ${fmtE(entry.total)} sur ${fmtE(entry.cible)} prévus">${fmtE(budgetTotal)}</span>`
+        ? `<span class="badge ${entry.cls}" title="${entry.perAd?'Cette pub':'Animation'} : ${fmtE(entry.total)} sur ${fmtE(entry.cible)} prévus">${fmtE(budgetTotal)}</span>`
         : `<span style="font-weight:500">${fmtE(budgetTotal)}</span>`
     }
     // Badge plateforme
