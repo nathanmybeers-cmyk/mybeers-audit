@@ -9,6 +9,7 @@
 //   GET (sans param)        → annuaire léger des fiches [{placeId, title, address}]
 //   GET ?place=<placeId>    → données complètes d'une fiche (note, avis, agrégats, points négatifs)
 //   &force=1                → ignore le cache résumé (6 h) et relit les avis chez Google
+// L'historique mensuel de la note est recalculé à chaque relecture et conservé dans gmb_rating_history.
 //
 // Secrets requis : GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN
 
@@ -249,6 +250,47 @@ function analyzeThemes(
   }
 }
 
+// ── Historique mensuel de la note (calculé depuis les dates de publication) ─
+// avg_cumul = moyenne de tous les avis publiés jusqu'à la fin du mois (≈ note affichée par Google à cette date)
+// avg_month = moyenne des avis publiés dans le mois. Les avis supprimés depuis ne sont plus comptés.
+function ratingHistory(placeId: string, stored: any[]) {
+  const byMonth: Record<string, { n: number; sum: number }> = {}
+  for (const rv of stored) {
+    const d = rv.create_time ?? rv.update_time
+    if (!d || !rv.star) continue
+    const m = String(d).slice(0, 7)
+    ;(byMonth[m] ??= { n: 0, sum: 0 }); byMonth[m].n++; byMonth[m].sum += rv.star
+  }
+  const months = Object.keys(byMonth).sort()
+  if (!months.length) return []
+  const out: any[] = []
+  const now = new Date().toISOString().slice(0, 7)
+  let [y, mo] = months[0].split("-").map(Number), n = 0, sum = 0
+  while (true) {
+    const key = `${y}-${String(mo).padStart(2, "0")}`
+    const cur = byMonth[key] ?? { n: 0, sum: 0 }
+    n += cur.n; sum += cur.sum
+    out.push({
+      place_id: placeId, month: `${key}-01`,
+      avg_cumul: n ? Math.round((sum / n) * 100) / 100 : null, count_cumul: n,
+      avg_month: cur.n ? Math.round((cur.sum / cur.n) * 100) / 100 : null, count_month: cur.n,
+    })
+    if (key >= now) break
+    mo++; if (mo > 12) { mo = 1; y++ }
+  }
+  return out
+}
+async function historyUpsert(rows: any[]): Promise<void> {
+  try {
+    for (let i = 0; i < rows.length; i += 500) {
+      await fetch(`${SB_URL}/rest/v1/gmb_rating_history`, {
+        method: "POST", headers: { ...sbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify(rows.slice(i, i + 500).map((r) => ({ ...r, computed_at: new Date().toISOString() }))),
+      })
+    }
+  } catch { /* non bloquant : la courbe reste dans la réponse */ }
+}
+
 // ── Agrégats sur l'ensemble stocké ───────────────────────────────────────────
 function summarize(placeId: string, info: any, stored: any[], sync: any) {
   const dist: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }
@@ -275,6 +317,7 @@ function summarize(placeId: string, info: any, stored: any[], sync: any) {
     negative: analyzeThemes(stored, NEG_THEMES, (s) => s > 0 && s <= 3),
     positive: analyzeThemes(stored, POS_THEMES, (s) => s >= 4),
     recent, newSinceLast: sync.newCount, ts: Date.now(),
+    history: ratingHistory(placeId, stored).map(({ place_id: _p, ...h }) => h),
   }
 }
 
@@ -303,6 +346,7 @@ Deno.serve(async (req) => {
     const sync = await syncReviews(token, place, info)   // relit tous les avis (statut de réponse à jour)
     const stored = await reviewsAll(place)               // ensemble complet conservé dans Supabase
     const summary = summarize(place, info, stored, sync)
+    await historyUpsert(ratingHistory(place, stored))    // historique de la note, conservé en base
     await cachePut(cacheKey, summary)
     return json(summary)
   } catch (e) {

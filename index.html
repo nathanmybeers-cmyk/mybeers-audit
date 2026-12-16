@@ -651,9 +651,14 @@ document.getElementById('l-pass').addEventListener('keydown', e=>{ if(e.key==='E
 const DB = {
   get cfg(){ try{ return JSON.parse(localStorage.getItem('rsf_cfg')||'[]') }catch(e){ return [] } },
   set cfg(v){ localStorage.setItem('rsf_cfg', JSON.stringify(v)) },
-  getCache(id,t,maxAge=7*86400000){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); if(!r) return null; if(Date.now()-r.ts > maxAge) return null; return r.d }catch(e){ return null } },
+  getCache(id,t,maxAge=7*86400000){
+    // Publicités sauvegardées en base : une seule liste (ads_all), découpée à la demande par période
+    if(t.startsWith('ads_') && t!=='ads_all'){ const all=this.getCache(id,'ads_all',maxAge); if(all) return adsForPeriod(all, t.slice(4)) }
+    try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); if(!r) return null; if(Date.now()-r.ts > maxAge) return null; return r.d }catch(e){ return null } },
   setCache(id,t,d){ try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e){ if(e.name==='QuotaExceededError'||e.code===22){ Object.keys(localStorage).filter(k=>k.startsWith('rsf_c_')).forEach(k=>localStorage.removeItem(k)); try{ localStorage.setItem(`rsf_c_${id}_${t}`, JSON.stringify({ts:Date.now(),d})) }catch(e2){ console.warn('Cache trop volumineux, non sauvegardé',e2) } } } },
-  getCacheTs(id,t){ try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); return r&&r.ts ? r.ts : null }catch(e){ return null } },
+  getCacheTs(id,t){
+    if(t.startsWith('ads_') && t!=='ads_all'){ const ts=this.getCacheTs(id,'ads_all'); if(ts) return ts }
+    try{ const r=JSON.parse(localStorage.getItem(`rsf_c_${id}_${t}`)||'null'); return r&&r.ts ? r.ts : null }catch(e){ return null } },
   clearCache(id){ Object.keys(localStorage).filter(k=>k.startsWith(`rsf_c_${id}`)).forEach(k=>localStorage.removeItem(k)) }
 }
 
@@ -1284,7 +1289,80 @@ async function deletePDV(id) {
 }
 
 // ── LOAD DATA ──────────────────────────────────────────────────────────────
+// ── PUBLICITÉS SAUVEGARDÉES EN BASE (Edge Function « ads-sync ») ────────────
+// Boosts terminés : table ads_boosts (totaux du boost entier, jamais redemandés à Meta).
+// Boosts en cours : renvoyés « en direct » par la fonction, qui les redemande à Meta à chaque fois.
+// Un boost compte dans la période où il a DÉMARRÉ. Tant que l'historique d'un établissement n'est
+// pas entièrement sauvegardé (ou si la base n'est pas en place), on reste sur l'appel direct à Meta.
+const ADS_SYNC_URL = `${SUPABASE_URL}/functions/v1/ads-sync`
+const SB_HEADERS = { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+const _adsInfo = {}   // pdvId → { stored, live, pendingFrom, warn } (affiché à côté de « Mis à jour le »)
+
+function adsForPeriod(all, period) {
+  if(!Array.isArray(all)) return all
+  if(!period || period==='30d'){ const d=new Date(); d.setDate(d.getDate()-29); const s=isoLocal(d); return all.filter(r=>(r.date_start||'')>=s) }
+  if(period.startsWith('range:')){ const [,a,b]=period.split(':'); return all.filter(r=>r.date_start && r.date_start>=a && r.date_start<=b) }
+  return all   // 'max', mois, année : le découpage est fait par getFiltered (selon la date de début)
+}
+
+async function adsSyncState(pdvId) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/ads_sync?pdv_id=eq.${encodeURIComponent(pdvId)}&select=*`, { headers: SB_HEADERS })
+  if(!r.ok) throw new Error('table ads_sync absente')
+  return (await r.json())[0] || null
+}
+async function adsSyncRun(pdvId) {
+  const r = await fetch(`${ADS_SYNC_URL}?pdv=${encodeURIComponent(pdvId)}`, { headers: SB_HEADERS })
+  const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }))
+  if(!r.ok || j.error) throw new Error(j.error || j.message || `HTTP ${r.status}`)
+  return j
+}
+async function adsStored(pdvId) {
+  let out = []
+  for(let off = 0; off < 20000; off += 1000) {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/ads_boosts?pdv_id=eq.${encodeURIComponent(pdvId)}&select=data&order=date_start.desc,campaign_id&offset=${off}&limit=1000`, { headers: SB_HEADERS })
+    if(!r.ok) throw new Error('lecture ads_boosts impossible')
+    const rows = await r.json()
+    out = out.concat(rows.map(x => x.data))
+    if(rows.length < 1000) break
+  }
+  return out
+}
+
+const _adsInflight = {}
 async function loadAds(pdv, force, period) {
+  if(!pdv.ad_account_id || !pdv.fb_token) return null
+  if(!force){ const c = DB.getCache(pdv.id, 'ads_all'); if(c) return adsForPeriod(c, period) }
+  // Un seul chargement à la fois par établissement (le tableau de bord demande plusieurs périodes en parallèle)
+  const run = (!force && _adsInflight[pdv.id]) || (_adsInflight[pdv.id] = loadAdsAll(pdv).finally(() => { delete _adsInflight[pdv.id] }))
+  const all = await run
+  return all ? adsForPeriod(all, period) : loadAdsLegacy(pdv, force, period)
+}
+
+// Liste complète (base + boosts en cours) ; null = rester sur l'appel direct à Meta
+async function loadAdsAll(pdv) {
+  let state = null
+  try { state = await adsSyncState(pdv.id) } catch(e) { return null }   // base pas encore installée
+  if(!state || !state.history_complete) {
+    // Premier remplissage pas terminé : affichage direct Meta, la sauvegarde avance côté serveur
+    adsSyncRun(pdv.id).catch(e => console.warn('[ads-sync]', e.message))
+    return null
+  }
+  let live = [], warn = ''
+  try { const s = await adsSyncRun(pdv.id); live = s.live || [] }
+  catch(e) { warn = e.message; console.warn('[ads-sync]', e.message) }
+  let stored
+  try { stored = await adsStored(pdv.id) } catch(e) { return null }
+  const liveIds = new Set(live.map(r => r.campaign_id))
+  const all = stored.filter(r => !liveIds.has(r.campaign_id)).concat(live)
+    .sort((a,b) => (b.date_start||'').localeCompare(a.date_start||''))
+  _adsInfo[pdv.id] = { stored: stored.length, live: live.length, pendingFrom: state.pending_from, warn }
+  // Boosts en cours indisponibles (quota Meta…) : on affiche la base sans la mettre en cache, pour réessayer
+  if(!warn) DB.setCache(pdv.id, 'ads_all', all)
+  return all
+}
+
+// Ancien chargement : tout est demandé à Meta pour la période (secours tant que la base n'est pas prête)
+async function loadAdsLegacy(pdv, force, period) {
   if(!pdv.ad_account_id || !pdv.fb_token) return null
   const cacheKey = 'ads_' + (period||'30d')
   if(!force){ const c=DB.getCache(pdv.id, cacheKey); if(c) return c }
@@ -1315,16 +1393,15 @@ async function loadAds(pdv, force, period) {
       if(isSharedAccount) {
         allowedCampaignIds = new Set()
         const instaId = pdv.instagram_account_id || ''
-        // Phase 1 : ad sets — promoted_object.page_id (Facebook) ou instagram_profile_id (Instagram)
+        // Phase 1 : ad sets — promoted_object.page_id (Facebook)
         for(const accountId of accountIds) {
           try {
-            let asurl = `${accountId}/adsets?fields=campaign_id,promoted_object{page_id,instagram_profile_id}&effective_status=${ST_ALL}&limit=200`
+            let asurl = `${accountId}/adsets?fields=campaign_id,promoted_object{page_id}&effective_status=${ST_ALL}&limit=200`
             while(asurl) {
               const d = await fetchMeta(asurl, pdv.fb_token)
               ;(d.data||[]).forEach(as => {
-                const matchFb = filterPageId && as.promoted_object?.page_id === filterPageId
-                const matchIg = instaId && as.promoted_object?.instagram_profile_id === instaId
-                if(as.campaign_id && (matchFb || matchIg)) allowedCampaignIds.add(as.campaign_id)
+                // (Meta ne fournit pas instagram_profile_id ici : les pubs Instagram sont reconnues en phase 2)
+                if(as.campaign_id && filterPageId && as.promoted_object?.page_id === filterPageId) allowedCampaignIds.add(as.campaign_id)
               })
               asurl = d.paging?.next ? d.paging.next.replace(/https:\/\/graph\.facebook\.com\/v[\d.]+\//,'').replace(/&access_token=[^&]+/,'') : null
               if(allowedCampaignIds.size > 3000) break
@@ -1333,7 +1410,8 @@ async function loadAds(pdv, force, period) {
         }
         console.log(`[filter] phase 1 adsets — campaign_ids=${allowedCampaignIds.size}`)
         // Phase 2 : créatifs — object_story_id (FB), object_story_spec.page_id, ou instagram_actor_id
-        if(allowedCampaignIds.size === 0) {
+        // (toujours exécutée : seule elle reconnaît les pubs Instagram)
+        {
           for(const accountId of accountIds) {
             try {
               let adurl = `${accountId}/ads?fields=campaign_id,creative{object_story_id,effective_object_story_id,object_story_spec{page_id,instagram_actor_id}}&limit=200`
@@ -1550,7 +1628,7 @@ async function renderDash(pdvId, force, period) {
   // L'utilisateur a pu changer d'onglet ou d'établissement pendant le chargement
   if(seq !== _dashSeq) return
 
-  setCacheTs(DB.getCacheTs(pdvId, 'ads_'+currentPeriod))
+  setCacheTs(DB.getCacheTs(pdvId, 'ads_'+currentPeriod), pdvId)
   const tb = document.getElementById('dash-tab-body')
   if(!tb) return
   tb.innerHTML = `<div id="t-ads">${renderAdsTab(ads, pdv, adsAll)}</div>`
@@ -1558,9 +1636,16 @@ async function renderDash(pdvId, force, period) {
 }
 
 // « Mis à jour le … » dans la barre du haut (vide si aucune date connue)
-function setCacheTs(ts) {
+function setCacheTs(ts, pdvId) {
   const el = document.getElementById('cache-ts')
-  if(el) el.textContent = ts ? 'Mis à jour le ' + new Date(ts).toLocaleDateString('fr-FR') : ''
+  if(!el) return
+  el.textContent = ts ? 'Mis à jour le ' + new Date(ts).toLocaleDateString('fr-FR') : ''
+  const i = pdvId && _adsInfo[pdvId]
+  if(i){
+    el.textContent += `${el.textContent?' · ':''}${i.stored} boosts en base · ${i.live} en cours`
+    el.title = i.pendingFrom ? `Sauvegarde complète jusqu'au ${new Date(i.pendingFrom).toLocaleDateString('fr-FR')} (début du plus ancien boost en cours)` : 'Sauvegarde complète'
+    if(i.warn) el.innerHTML += ` · <span style="color:var(--red)" title="${escHtml(i.warn)}">boosts en cours indisponibles</span>`
+  }
 }
 
 let _dashSeq = 0
@@ -1609,6 +1694,67 @@ async function renderAvisGoogleTab(pdv, force) {
   _avisCurrent = { loc, pdv }
   tb.innerHTML = avisGoogleBody(loc, loc.ts)
   setTimeout(()=>drawAvisChart(loc), 60)
+  loadRatingHistory(pdv.gmb_place_id, loc).then(h => drawRatingHistory(h, loc)).catch(e => {
+    const n = document.getElementById('avis-history-note'); if(n) n.textContent = 'Historique indisponible : ' + e.message
+  })
+}
+
+// Historique mensuel de la note : 1) renvoyé par la fonction avis-google, 2) table gmb_rating_history,
+// 3) à défaut, recalculé ici depuis les avis stockés (gmb_reviews, date de publication de chaque avis)
+async function loadRatingHistory(placeId, loc) {
+  if(Array.isArray(loc.history) && loc.history.length) return loc.history
+  const q = encodeURIComponent(placeId)
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/gmb_rating_history?place_id=eq.${q}&select=month,avg_cumul,count_cumul,avg_month,count_month&order=month`, { headers: SB_HEADERS })
+    if(r.ok){ const rows = await r.json(); if(rows.length) return rows }
+  } catch(e) {}
+  let reviews = []
+  for(let off = 0; off < 10000; off += 1000) {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/gmb_reviews?place_id=eq.${q}&select=star,create_time&order=create_time&offset=${off}&limit=1000`, { headers: SB_HEADERS })
+    if(!r.ok) throw new Error('avis stockés illisibles')
+    const rows = await r.json(); reviews = reviews.concat(rows); if(rows.length < 1000) break
+  }
+  const by = {}
+  reviews.forEach(rv => { if(!rv.star || !rv.create_time) return; const m = rv.create_time.slice(0,7); (by[m] = by[m] || {n:0,s:0}); by[m].n++; by[m].s += rv.star })
+  const months = Object.keys(by).sort(); if(!months.length) return []
+  const out = [], now = isoLocal(new Date()).slice(0,7)
+  let [y, mo] = months[0].split('-').map(Number), n = 0, sum = 0
+  while(true){
+    const k = `${y}-${String(mo).padStart(2,'0')}`, c = by[k] || {n:0,s:0}
+    n += c.n; sum += c.s
+    out.push({ month: k+'-01', avg_cumul: n ? Math.round(sum/n*100)/100 : null, count_cumul: n, avg_month: c.n ? Math.round(c.s/c.n*100)/100 : null, count_month: c.n })
+    if(k >= now) break
+    mo++; if(mo > 12){ mo = 1; y++ }
+  }
+  return out
+}
+
+function drawRatingHistory(hist, loc) {
+  const ctx = document.getElementById('avis-history-chart'), note = document.getElementById('avis-history-note')
+  if(!ctx) return
+  if(!hist.length){ if(note) note.textContent = 'Aucun avis daté : historique indisponible.'; return }
+  const mois = ['janv.','févr.','mars','avr.','mai','juin','juil.','août','sept.','oct.','nov.','déc.']
+  const labels = hist.map(h => { const [y,m] = String(h.month).split('-'); return `${mois[+m-1]} ${y.slice(2)}` })
+  const cum = hist.map(h => h.avg_cumul === null ? null : +h.avg_cumul)
+  const vals = cum.filter(v => v !== null).concat(hist.filter(h => h.avg_month !== null).map(h => +h.avg_month))
+  const yMin = Math.max(1, Math.floor((Math.min(...vals) - 0.2) * 2) / 2)
+  if(charts['avisHist']) charts['avisHist'].destroy()
+  charts['avisHist'] = new Chart(ctx, {
+    data: { labels, datasets: [
+      { type: 'line', label: 'Note cumulée', data: cum, borderColor: '#1a8a4a', backgroundColor: '#1a8a4a', borderWidth: 2, pointRadius: hist.length > 36 ? 0 : 2, tension: 0.25, yAxisID: 'y', order: 1 },
+      { type: 'bar', label: 'Note du mois', data: hist.map(h => h.avg_month === null ? null : +h.avg_month), backgroundColor: 'rgba(245,180,0,0.45)', borderRadius: 3, yAxisID: 'y', order: 2 },
+    ]},
+    options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+      scales: { y: { min: yMin, max: 5, ticks: { stepSize: 0.5, callback: v => String(v).replace('.',',') } }, x: { ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 14, font: { size: 10 } } } },
+      plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+        tooltip: { callbacks: { label: c => { const h = hist[c.dataIndex]
+          return c.dataset.type === 'line' ? ` Note cumulée : ${String(h.avg_cumul).replace('.',',')} (${fmt(h.count_cumul)} avis)`
+            : (h.count_month ? ` Note du mois : ${String(h.avg_month).replace('.',',')} (${fmt(h.count_month)} avis)` : ' Aucun avis ce mois') } } } } }
+  })
+  const last = hist[hist.length-1]
+  if(note) note.textContent = `Note recalculée à partir de la date de publication de chaque avis encore en ligne (${fmt(last.count_cumul)} avis). `
+    + `Dernière valeur : ${String(last.avg_cumul).replace('.',',')} ; note affichée par Google : ${loc.averageRating ? loc.averageRating.toFixed(1).replace('.',',') : '—'}. `
+    + `L'écart éventuel vient des avis supprimés et de l'arrondi de Google.`
 }
 
 let _avisCurrent = null
@@ -1778,6 +1924,11 @@ function avisGoogleBody(loc, ts) {
       <div class="kc"><div class="kl">Taux de réponse</div><div class="kv" style="color:${loc.responseRate>=70?'var(--green)':loc.responseRate>=40?'var(--amber)':'var(--red)'}">${loc.responseRate}%</div><div class="ks">sur ${fmt(loc.fetchedCount)} avis analysés</div></div>
       <div class="kc"><div class="kl">Négatifs sans réponse</div><div class="kv" style="color:${loc.negativeNoReply>0?'var(--red)':'var(--green)'}">${fmt(loc.negativeNoReply)}</div><div class="ks">≤ 3 ★ sans réponse</div></div>
     </div>
+    <div class="card" style="margin-bottom:1.25rem">
+      <div class="ct">Évolution de la note <span style="font-weight:400;font-size:11px;color:var(--tx3)">— courbe : note cumulée (≈ note Google à la fin du mois) · barres : note moyenne des avis du mois</span></div>
+      <div class="chart-wrap" style="height:240px"><canvas id="avis-history-chart"></canvas></div>
+      <p id="avis-history-note" style="font-size:11px;color:var(--tx3);margin-top:.5rem">Calcul de l'historique…</p>
+    </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:1.25rem;margin-bottom:1.25rem">
       <div class="card"><div class="ct">Répartition par étoiles</div>${[5,4,3,2,1].map(bar).join('')}<div class="chart-wrap" style="height:160px;margin-top:1rem"><canvas id="avis-chart"></canvas></div></div>
       <div class="card"><div class="ct">Avis récents</div>${recent}</div>
@@ -1827,8 +1978,9 @@ async function toggleAudienceRow(trEl, campaignId, pdvId) {
   const pdv = (sheetConfig || DB.cfg).find(x => x.id === pdvId)
   if (!pdv) return
   try {
-    const d = await fetchMeta(`${campaignId}/adsets?fields=name,targeting`, pdv.fb_token)
-    const adsets = d.data || []
+    // Ciblage déjà sauvegardé avec le boost (base) → aucun appel à Meta ; sinon on le demande
+    const known = (DB.getCache(pdvId, 'ads_all') || []).find(r => r.campaign_id === campaignId)
+    const adsets = known?._adsets || (await fetchMeta(`${campaignId}/adsets?fields=name,targeting`, pdv.fb_token)).data || []
     if (!adsets.length) {
       detailTr.innerHTML = `<td colspan="${cols}" style="padding:.75rem 1.25rem;background:var(--bg3);font-size:12px;color:var(--tx3)">Aucun ensemble de publicités trouvé.</td>`
       return
@@ -1886,13 +2038,6 @@ async function toggleAudienceRow(trEl, campaignId, pdvId) {
 }
 
 // ── FILTERING ──────────────────────────────────────────────────────────────
-function campEnd(r) {
-  // Pour une campagne sans date_stop, plafonne à date_start + 366 jours (max aujourd'hui)
-  // Évite que les vieilles campagnes sans fin remontent sur des mois récents
-  if(r.date_stop) return new Date(r.date_stop)
-  const cap = new Date(r.date_start); cap.setDate(cap.getDate() + 366)
-  return cap < new Date() ? cap : new Date()
-}
 function getFiltered(data30d, dataAll) {
   const d30 = (data30d && Array.isArray(data30d) && !data30d.error) ? data30d : []
   const dAll = (dataAll && Array.isArray(dataAll)) ? dataAll : []
@@ -1901,17 +2046,19 @@ function getFiltered(data30d, dataAll) {
   if(currentPeriod.startsWith('range:')) return dAll
   if(currentPeriod.startsWith('year-')) {
     const fy = parseInt(currentPeriod.replace('year-',''))
-    const yStart = new Date(fy, 0, 1), yEnd = new Date(fy, 11, 31)
-    const fromAll = dAll.filter(r => { if(!r.date_start) return false; return new Date(r.date_start) <= yEnd && campEnd(r) >= yStart })
+    // Un boost compte dans la période où il a démarré (règle de la sauvegarde en base)
+    const inYear = r => !!r.date_start && r.date_start.startsWith(fy + '-')
+    const fromAll = dAll.filter(inYear)
     if(fromAll.length) return fromAll
-    return d30.filter(r => { if(!r.date_start) return false; return new Date(r.date_start) <= yEnd && campEnd(r) >= yStart })
+    return d30.filter(inYear)
   }
   if(currentPeriod.includes('-')) {
     const [fy,fm] = currentPeriod.split('-').map(Number)
-    const mStart = new Date(fy, fm, 1), mEnd = new Date(fy, fm+1, 0)
-    const fromAll = dAll.filter(r => { if(!r.date_start) return false; return new Date(r.date_start) <= mEnd && campEnd(r) >= mStart })
+    const ym = `${fy}-${String(fm+1).padStart(2,'0')}`
+    const inMonth = r => !!r.date_start && r.date_start.startsWith(ym)
+    const fromAll = dAll.filter(inMonth)
     if(fromAll.length) return fromAll
-    return d30.filter(r => { if(!r.date_start) return false; return new Date(r.date_start) <= mEnd && campEnd(r) >= mStart })
+    return d30.filter(inMonth)
   }
   return dAll
 }
