@@ -12,7 +12,7 @@
 //   GET ?cron=1&batch=2            → passage nocturne : les N établissements les moins récemment synchronisés
 //
 // Le token Meta est lu dans la table etablissements avec la clé service_role : il ne transite pas par l'app.
-// Déploiement : éditeur web Supabase, sans vérification JWT (comme avis-google).
+// Déploiement : éditeur web Supabase, sans vérification JWT (comme avis-google). Adresse réelle : /functions/v1/bright-handler
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",

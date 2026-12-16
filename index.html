@@ -1294,7 +1294,7 @@ async function deletePDV(id) {
 // Boosts en cours : renvoyés « en direct » par la fonction, qui les redemande à Meta à chaque fois.
 // Un boost compte dans la période où il a DÉMARRÉ. Tant que l'historique d'un établissement n'est
 // pas entièrement sauvegardé (ou si la base n'est pas en place), on reste sur l'appel direct à Meta.
-const ADS_SYNC_URL = `${SUPABASE_URL}/functions/v1/ads-sync`
+const ADS_SYNC_URL = `${SUPABASE_URL}/functions/v1/bright-handler`   // fonction « ads-sync » (adresse attribuée par Supabase)
 const SB_HEADERS = { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
 const _adsInfo = {}   // pdvId → { stored, live, pendingFrom, warn } (affiché à côté de « Mis à jour le »)
 

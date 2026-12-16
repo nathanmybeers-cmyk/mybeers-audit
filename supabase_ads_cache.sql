@@ -78,7 +78,7 @@ select cron.schedule(
   'ads-sync-nightly',
   '*/5 0-3 * * *',
   $$ select net.http_get(
-       url := 'https://kndaguwcpypcmjpkxpbw.supabase.co/functions/v1/ads-sync?cron=1&batch=2',
+       url := 'https://kndaguwcpypcmjpkxpbw.supabase.co/functions/v1/bright-handler?cron=1&batch=2',
        timeout_milliseconds := 300000
      ) $$
 );
